@@ -1,0 +1,32 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "FerroTeX",
+  "version": "0.1.0",
+  "identifier": "dev.ferrotex.app",
+  "build": {
+    "frontendDist": "../../web/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "FerroTeX — LaTeX Studio",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 960,
+        "minHeight": 640,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["deb", "appimage"],
+    "icon": ["icons/icon.png"],
+    "shortDescription": "Local-first and collaborative LaTeX IDE powered by Rust",
+    "longDescription": "FerroTeX pairs a Rust/Axum backend with CodeMirror 6, PDF.js, SyncTeX, real-time Yrs CRDT collaboration, version history, and BibTeX management."
+  }
+}

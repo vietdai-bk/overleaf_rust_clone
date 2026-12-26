@@ -1,0 +1,28 @@
+services:
+  ferrotex:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.server
+    ports:
+      - "8080:8080"
+    environment:
+      FERROTEX_HOST: "0.0.0.0"
+      FERROTEX_PORT: "8080"
+      FERROTEX_DATA_DIR: "/data"
+      FERROTEX_STATIC_DIR: "/app/web/dist"
+      FERROTEX_AUTH_REQUIRED: "${FERROTEX_AUTH_REQUIRED:-false}"
+      FERROTEX_COMPILER_BACKEND: "${FERROTEX_COMPILER_BACKEND:-local}"
+      FERROTEX_DOCKER_IMAGE: "${FERROTEX_DOCKER_IMAGE:-ferrotex-texlive:latest}"
+    volumes:
+      - ferrotex_data:/data
+    restart: unless-stopped
+
+  texlive-sandbox:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.texlive
+    image: ferrotex-texlive:latest
+    profiles: ["sandbox"]
+
+volumes:
+  ferrotex_data:

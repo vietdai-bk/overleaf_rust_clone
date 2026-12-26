@@ -1,0 +1,15 @@
+/target
+/data
+web/node_modules
+web/dist
+*.db
+*.db-shm
+*.db-wal
+.env
+desktop-electron/node_modules
+desktop-electron/dist
+desktop-electron/bin
+dist-web-linux
+dist-windows
+target-win
+*.tsbuildinfo

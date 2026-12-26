@@ -1,0 +1,53 @@
+{
+  "name": "ferrotex-desktop",
+  "version": "0.1.0",
+  "description": "FerroTeX — Portable LaTeX IDE powered by Rust, Yjs CRDT, and bundled Tectonic",
+  "homepage": "https://github.com/ferrotex/ferrotex",
+  "desktopName": "ferrotex.desktop",
+  "author": "FerroTeX <dev@ferrotex.dev>",
+  "license": "MIT",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --linux AppImage deb"
+  },
+  "devDependencies": {
+    "electron": "35.7.5",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "dev.ferrotex.app",
+    "productName": "FerroTeX",
+    "copyright": "Copyright © 2026 FerroTeX",
+    "files": [
+      "main.js",
+      "icon.png",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "bin",
+        "to": "bin",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "syncDesktopName": true,
+      "icon": "icon.png",
+      "category": "Office",
+      "maintainer": "FerroTeX <dev@ferrotex.dev>",
+      "synopsis": "Portable Overleaf-like LaTeX IDE",
+      "artifactName": "FerroTeX-${version}-linux-${arch}.${ext}"
+    },
+    "deb": {
+      "packageName": "ferrotex",
+      "compression": "xz"
+    }
+  }
+}

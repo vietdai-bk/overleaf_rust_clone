@@ -1,0 +1,14 @@
+[package]
+name = "ferrotex-desktop"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+ferrotex-core = { path = "../../crates/ferrotex-core" }
+ferrotex-server = { path = "../../crates/ferrotex-server" }
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
