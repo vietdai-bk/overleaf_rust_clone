@@ -1,4 +1,5 @@
 import type {
+  AdminUsersResponse,
   CommentThread,
   CompileResult,
   CompilerEngine,
@@ -92,8 +93,65 @@ export const api = {
   },
 
   // Auth
-  me(): Promise<{ auth_required: boolean; user: User }> {
+  me(): Promise<{
+    auth_required: boolean;
+    allow_register?: boolean;
+    allow_guest_share?: boolean;
+    user: User;
+  }> {
     return request('/api/auth/me');
+  },
+
+  changePassword(payload: {
+    current_password: string;
+    new_password: string;
+  }): Promise<{ token: string; user: User }> {
+    return request('/api/auth/change-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+
+  // Admin user provisioning
+  adminListUsers(): Promise<AdminUsersResponse> {
+    return request('/api/admin/users');
+  },
+
+  adminCreateUser(payload: {
+    email: string;
+    display_name: string;
+    password: string;
+    is_admin?: boolean;
+  }): Promise<User> {
+    return request('/api/admin/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+
+  adminUpdateUser(
+    userId: string,
+    payload: {
+      display_name?: string;
+      is_admin?: boolean;
+      disabled?: boolean;
+      password?: string;
+      revoke_sessions?: boolean;
+    },
+  ): Promise<User> {
+    return request(`/api/admin/users/${encodeURIComponent(userId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+
+  adminDeleteUser(userId: string): Promise<void> {
+    return request(`/api/admin/users/${encodeURIComponent(userId)}`, {
+      method: 'DELETE',
+    });
   },
 
   register(payload: {

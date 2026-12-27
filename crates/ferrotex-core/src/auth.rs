@@ -22,12 +22,20 @@ pub fn pick_user_color(seed: &str) -> String {
     USER_COLORS[idx].to_string()
 }
 
+fn default_tv() -> i64 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthClaims {
     pub sub: String,
     pub email: String,
     pub display_name: String,
     pub color: String,
+    #[serde(default)]
+    pub is_admin: bool,
+    #[serde(default = "default_tv")]
+    pub tv: i64,
     #[serde(default)]
     pub guest: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,12 +100,19 @@ impl AuthService {
     }
 
     pub fn issue_user_token(&self, user: &User) -> Result<String, CoreError> {
-        let exp = (Utc::now() + Duration::days(30)).timestamp() as usize;
+        let ttl_days: i64 = std::env::var("FERROTEX_JWT_TTL_DAYS")
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .map(|d| d.clamp(1, 90))
+            .unwrap_or(30);
+        let exp = (Utc::now() + Duration::days(ttl_days)).timestamp() as usize;
         let claims = AuthClaims {
             sub: user.id.clone(),
             email: user.email.clone(),
             display_name: user.display_name.clone(),
             color: user.color.clone(),
+            is_admin: user.is_admin,
+            tv: user.token_version,
             guest: false,
             share_token: None,
             exp,
@@ -124,6 +139,9 @@ impl AuthService {
             email: format!("{id}@guest.local"),
             display_name: name.to_string(),
             color: color.clone(),
+            is_admin: false,
+            disabled: false,
+            token_version: 1,
             created_at: Utc::now(),
         };
         let exp = (Utc::now() + Duration::days(7)).timestamp() as usize;
@@ -132,6 +150,8 @@ impl AuthService {
             email: user.email.clone(),
             display_name: user.display_name.clone(),
             color,
+            is_admin: false,
+            tv: 1,
             guest: true,
             share_token: Some(share_token.to_string()),
             exp,
@@ -167,12 +187,17 @@ mod tests {
             email: "alice@example.com".into(),
             display_name: "Alice".into(),
             color: pick_user_color("alice@example.com"),
+            is_admin: true,
+            disabled: false,
+            token_version: 3,
             created_at: Utc::now(),
         };
         let token = auth.issue_user_token(&user).unwrap();
         let claims = auth.verify_token(&token).unwrap();
         assert_eq!(claims.sub, "u1");
         assert_eq!(claims.email, "alice@example.com");
+        assert!(claims.is_admin);
+        assert_eq!(claims.tv, 3);
         assert!(!claims.guest);
 
         let (guest_token, guest_user) = auth.issue_guest_token("Bob", "tok123").unwrap();

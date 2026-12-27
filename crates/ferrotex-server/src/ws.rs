@@ -20,7 +20,7 @@ pub async fn project_ws(
     State(state): State<AppState>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let auth = match resolve_auth(&state, &headers, query.token.as_deref()) {
+    let auth = match resolve_auth(&state, &headers, query.token.as_deref()).await {
         Ok(u) => u,
         Err(err) => return err.into_response(),
     };
@@ -71,7 +71,7 @@ pub async fn doc_ws(
     State(state): State<AppState>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let auth = match resolve_auth(&state, &headers, query.token.as_deref()) {
+    let auth = match resolve_auth(&state, &headers, query.token.as_deref()).await {
         Ok(u) => u,
         Err(err) => return err.into_response(),
     };

@@ -90,12 +90,34 @@ impl FromStr for ProjectRole {
     }
 }
 
+fn default_token_version() -> i64 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
     pub id: String,
     pub email: String,
     pub display_name: String,
     pub color: String,
+    #[serde(default)]
+    pub is_admin: bool,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default = "default_token_version", skip_serializing)]
+    pub token_version: i64,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminUserSummary {
+    pub id: String,
+    pub email: String,
+    pub display_name: String,
+    pub color: String,
+    pub is_admin: bool,
+    pub disabled: bool,
+    pub project_count: i64,
     pub created_at: DateTime<Utc>,
 }
 

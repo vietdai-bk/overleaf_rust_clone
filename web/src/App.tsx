@@ -13,6 +13,7 @@ import {
   Play,
   Settings,
   Share2,
+  ShieldCheck,
   Sun,
   UserRound,
 } from 'lucide-react';
@@ -33,6 +34,7 @@ import type {
 import { extractLabelsAndCitations, extractOutline } from './editor/latexLanguage';
 import { LatexEditor, type LatexEditorHandle } from './editor/LatexEditor';
 import type { PeerPresence } from './editor/yjsProvider';
+import { AdminPanel } from './components/AdminPanel';
 import { AuthModal } from './components/AuthModal';
 import { BibManagerPanel } from './components/BibManagerPanel';
 import { CommentsPanel, type PendingCommentDraft } from './components/CommentsPanel';
@@ -75,7 +77,10 @@ export function App() {
 
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [authRequired, setAuthRequired] = useState(false);
+  const [allowRegister, setAllowRegister] = useState(true);
+  const [allowGuestShare, setAllowGuestShare] = useState(true);
   const [pendingShareToken, setPendingShareToken] = useState<string | null>(null);
+  const [adminOpen, setAdminOpen] = useState(false);
 
   const [templates, setTemplates] = useState<TemplateInfo[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -261,12 +266,27 @@ export function App() {
         api.health().catch(() => null),
       ]);
       setTemplates(tpls);
-      if (healthRes) setHealth(healthRes);
+      if (healthRes) {
+        setHealth(healthRes);
+        setAuthRequired(Boolean(healthRes.auth_required));
+        if (healthRes.allow_register !== undefined) setAllowRegister(healthRes.allow_register);
+        if (healthRes.allow_guest_share !== undefined) {
+          setAllowGuestShare(healthRes.allow_guest_share);
+        }
+      }
       if (meRes) {
         setAuthRequired(meRes.auth_required);
+        if (meRes.allow_register !== undefined) setAllowRegister(meRes.allow_register);
+        if (meRes.allow_guest_share !== undefined) {
+          setAllowGuestShare(meRes.allow_guest_share);
+        }
         setCurrentUser(meRes.user);
+        if (window.location.pathname === '/admin' && meRes.user.is_admin) {
+          setAdminOpen(true);
+        }
       } else {
         setCurrentUser(null);
+        setAdminOpen(false);
         setAuthOpen(true);
       }
       setProjects(list);
@@ -733,6 +753,22 @@ export function App() {
             {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
           </button>
 
+          {currentUser?.is_admin && (
+            <button
+              className="btn-icon"
+              title="Admin Panel"
+              aria-label="Admin Panel"
+              onClick={() => {
+                setAdminOpen(true);
+                if (window.location.pathname !== '/admin') {
+                  window.history.pushState({}, '', '/admin');
+                }
+              }}
+            >
+              <ShieldCheck size={15} />
+            </button>
+          )}
+
           <button
             className="btn-icon"
             title={currentUser ? currentUser.display_name : 'Account'}
@@ -1123,6 +1159,8 @@ export function App() {
         open={authOpen}
         currentUser={currentUser}
         authRequired={authRequired}
+        allowRegister={allowRegister}
+        allowGuestShare={allowGuestShare}
         pendingShareToken={pendingShareToken}
         onClose={() => setAuthOpen(false)}
         onLogin={async (email, password) => {
@@ -1135,6 +1173,9 @@ export function App() {
             toast(`Signed in and joined "${joined.project.name}"`);
           } else {
             await bootstrap();
+            if (res.user.is_admin && window.location.pathname === '/admin') {
+              setAdminOpen(true);
+            }
             toast(`Signed in as ${res.user.display_name}`);
           }
         }}
@@ -1152,7 +1193,7 @@ export function App() {
           }
         }}
         onGuestJoin={
-          pendingShareToken
+          pendingShareToken && allowGuestShare
             ? async (displayName) => {
                 const res = await api.joinByShareLink(pendingShareToken, displayName);
                 if (res.token) setAuthToken(res.token);
@@ -1163,12 +1204,43 @@ export function App() {
               }
             : undefined
         }
+        onChangePassword={async (currentPassword, newPassword) => {
+          const res = await api.changePassword({
+            current_password: currentPassword,
+            new_password: newPassword,
+          });
+          setAuthToken(res.token);
+          setCurrentUser(res.user);
+          toast('Password updated');
+        }}
+        onOpenAdmin={() => {
+          setAdminOpen(true);
+          if (window.location.pathname !== '/admin') {
+            window.history.pushState({}, '', '/admin');
+          }
+        }}
         onLogout={() => {
           setAuthToken(null);
           setShareToken(null);
+          setAdminOpen(false);
+          if (window.location.pathname === '/admin') {
+            window.history.replaceState({}, '', '/');
+          }
           void bootstrap();
           toast('Signed out');
         }}
+      />
+
+      <AdminPanel
+        open={adminOpen}
+        currentUser={currentUser}
+        onClose={() => {
+          setAdminOpen(false);
+          if (window.location.pathname === '/admin') {
+            window.history.pushState({}, '', '/');
+          }
+        }}
+        onToast={toast}
       />
 
       <div className="toast-container">

@@ -6,6 +6,8 @@ pub mod routes;
 pub mod state;
 pub mod ws;
 
+use axum::http::{header, HeaderValue};
+use axum::middleware::{self, Next};
 use axum::routing::get;
 use axum::Router;
 use ferrotex_core::{
@@ -17,9 +19,27 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
+
+fn parse_bool_env(name: &str, default: bool) -> bool {
+    std::env::var(name)
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(default)
+}
+
+async fn security_headers(
+    req: axum::extract::Request,
+    next: Next,
+) -> axum::response::Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.entry(header::X_CONTENT_TYPE_OPTIONS).or_insert_with(|| HeaderValue::from_static("nosniff"));
+    headers.entry(header::X_FRAME_OPTIONS).or_insert_with(|| HeaderValue::from_static("SAMEORIGIN"));
+    headers.entry(header::REFERRER_POLICY).or_insert_with(|| HeaderValue::from_static("no-referrer"));
+    resp
+}
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -28,6 +48,9 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     pub static_dir: Option<PathBuf>,
     pub auth_required: bool,
+    pub allow_register: bool,
+    pub allow_guest_share: bool,
+    pub cors_origin: Option<String>,
     pub jwt_secret: Option<String>,
     pub compiler_backend: String,
     pub docker_image: String,
@@ -54,9 +77,13 @@ impl ServerConfig {
             }
             Err(_) => Some(PathBuf::from("./web/dist")),
         };
-        let auth_required = std::env::var("FERROTEX_AUTH_REQUIRED")
-            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-            .unwrap_or(false);
+        let auth_required = parse_bool_env("FERROTEX_AUTH_REQUIRED", false);
+        let allow_register = parse_bool_env("FERROTEX_ALLOW_REGISTER", true);
+        let allow_guest_share = parse_bool_env("FERROTEX_ALLOW_GUEST_SHARE", true);
+        let cors_origin = std::env::var("FERROTEX_CORS_ORIGIN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let jwt_secret = std::env::var("FERROTEX_JWT_SECRET").ok();
         let compiler_backend = std::env::var("FERROTEX_COMPILER_BACKEND")
             .unwrap_or_else(|_| "local".to_string())
@@ -71,6 +98,9 @@ impl ServerConfig {
             data_dir,
             static_dir,
             auth_required,
+            allow_register,
+            allow_guest_share,
+            cors_origin,
             jwt_secret,
             compiler_backend,
             docker_image,
@@ -116,10 +146,27 @@ pub async fn start_server(
     let auth = Arc::new(AuthService::load_or_create(&data_dir, config.jwt_secret).await?);
     let local_user = repo.ensure_local_user().await?;
 
+    if let (Ok(admin_email), Ok(admin_pass)) = (
+        std::env::var("FERROTEX_BOOTSTRAP_ADMIN_EMAIL"),
+        std::env::var("FERROTEX_BOOTSTRAP_ADMIN_PASSWORD"),
+    ) {
+        let email = admin_email.trim();
+        let pass = admin_pass.trim();
+        if !email.is_empty() && !pass.is_empty() {
+            let name = std::env::var("FERROTEX_BOOTSTRAP_ADMIN_NAME")
+                .unwrap_or_else(|_| "Administrator".to_string());
+            let hash = AuthService::hash_password(pass)?;
+            let admin = repo.bootstrap_admin_user(email, &name, &hash).await?;
+            tracing::info!(admin_email = %admin.email, "Bootstrapped admin account");
+        }
+    }
+
     tracing::info!(
         ?toolchain,
         compiler_backend = %backend_name,
         auth_required = config.auth_required,
+        allow_register = config.allow_register,
+        allow_guest_share = config.allow_guest_share,
         data_dir = %data_dir.display(),
         "FerroTeX starting"
     );
@@ -132,10 +179,12 @@ pub async fn start_server(
         toolchain,
         auth,
         config.auth_required,
+        config.allow_register,
+        config.allow_guest_share,
         local_user.clone(),
     );
 
-    if state.repo.list_projects().await?.is_empty() {
+    if !config.auth_required && state.repo.list_projects().await?.is_empty() {
         let seeded = routes::create_project_from_template(
             &state,
             "FerroTeX Sample Paper",
@@ -155,19 +204,43 @@ pub async fn start_server(
     let flusher_state = state.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(2));
+        let mut ticks: u64 = 0;
         loop {
             interval.tick().await;
-            flusher_state
-                .collab
-                .flush_all_dirty(&flusher_state.storage)
-                .await;
+            ticks = ticks.wrapping_add(1);
+            if ticks.is_multiple_of(30) {
+                let evicted = flusher_state
+                    .collab
+                    .evict_idle_rooms(&flusher_state.storage)
+                    .await;
+                if evicted > 0 {
+                    tracing::debug!(evicted, "Evicted idle CRDT rooms");
+                }
+            } else {
+                flusher_state
+                    .collab
+                    .flush_all_dirty(&flusher_state.storage)
+                    .await;
+            }
         }
     });
 
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+    let cors = match config.cors_origin.as_deref() {
+        Some(origin) => match HeaderValue::from_str(origin) {
+            Ok(val) => CorsLayer::new()
+                .allow_origin(AllowOrigin::exact(val))
+                .allow_methods(Any)
+                .allow_headers(Any),
+            Err(_) => CorsLayer::new()
+                .allow_origin(Any)
+                .allow_methods(Any)
+                .allow_headers(Any),
+        },
+        None => CorsLayer::new()
+            .allow_origin(Any)
+            .allow_methods(Any)
+            .allow_headers(Any),
+    };
 
     let app = Router::new()
         .nest("/api", routes::api_router())
@@ -188,7 +261,10 @@ pub async fn start_server(
         }
     };
 
-    let app = app.layer(cors).layer(TraceLayer::new_for_http());
+    let app = app
+        .layer(middleware::from_fn(security_headers))
+        .layer(cors)
+        .layer(TraceLayer::new_for_http());
 
     let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;

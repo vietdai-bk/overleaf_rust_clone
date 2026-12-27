@@ -1,5 +1,6 @@
 use crate::auth_mw::{
-    extract_share_token, require_edit, require_manage, resolve_auth, resolve_project_role,
+    extract_share_token, require_admin, require_edit, require_manage, resolve_auth,
+    resolve_project_role,
 };
 use crate::state::{AppState, ProjectEvent};
 use axum::body::Body;
@@ -34,6 +35,7 @@ impl IntoResponse for ApiError {
             CoreError::AlreadyExists(_) => StatusCode::CONFLICT,
             CoreError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             CoreError::Forbidden(_) => StatusCode::FORBIDDEN,
+            CoreError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             CoreError::CompileTimeout(_) => StatusCode::GATEWAY_TIMEOUT,
             CoreError::CompileFailed(_) | CoreError::SyncTexFailed(_) => {
                 StatusCode::UNPROCESSABLE_ENTITY
@@ -55,6 +57,16 @@ pub fn api_router() -> Router<AppState> {
         .route("/auth/register", post(register))
         .route("/auth/login", post(login))
         .route("/auth/me", get(auth_me))
+        .route("/auth/change-password", post(change_password))
+        // Admin user management
+        .route(
+            "/admin/users",
+            get(admin_list_users).post(admin_create_user),
+        )
+        .route(
+            "/admin/users/{user_id}",
+            patch(admin_update_user).delete(admin_delete_user),
+        )
         // Share join
         .route("/share/{token}/join", post(join_by_share_link))
         // Projects
@@ -137,15 +149,20 @@ pub fn api_router() -> Router<AppState> {
 // ----------------------------------------------------------------------
 
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
-    Json(json!({
+    let mut body = json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
         "auth_required": state.auth_required,
+        "allow_register": state.allow_register,
+        "allow_guest_share": state.allow_guest_share,
         "local_fs_enabled": !state.auth_required,
-        "default_data_dir": state.storage.data_dir().to_string_lossy(),
         "compiler_backend": state.compiler_backend_name,
         "toolchain": state.toolchain,
-    }))
+    });
+    if !state.auth_required {
+        body["default_data_dir"] = json!(state.storage.data_dir().to_string_lossy());
+    }
+    Json(body)
 }
 
 async fn list_templates() -> impl IntoResponse {
@@ -311,7 +328,7 @@ async fn pick_local_folder(
     headers: HeaderMap,
     payload: Option<Json<PickFolderPayload>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _auth = resolve_auth(&state, &headers, None)?;
+    let _auth = resolve_auth(&state, &headers, None).await?;
     if state.auth_required {
         return Err(ApiError(CoreError::Forbidden(
             "native folder picker is only available in local single-user mode".into(),
@@ -436,10 +453,36 @@ struct RegisterPayload {
     password: String,
 }
 
+fn client_ip(headers: &HeaderMap) -> String {
+    if let Some(ip) = headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return ip.to_string();
+    }
+    if let Some(ip) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return ip.to_string();
+    }
+    "unknown".to_string()
+}
+
 async fn register(
     State(state): State<AppState>,
     Json(payload): Json<RegisterPayload>,
 ) -> Result<impl IntoResponse, ApiError> {
+    if !state.allow_register {
+        return Err(ApiError(CoreError::Forbidden(
+            "public registration is disabled; please ask the administrator for an account".into(),
+        )));
+    }
     let hash = AuthService::hash_password(&payload.password)?;
     let user = state
         .repo
@@ -457,18 +500,32 @@ struct LoginPayload {
 
 async fn login(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(payload): Json<LoginPayload>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let Some((user, hash)) = state.repo.get_user_by_email(&payload.email).await? else {
+    let ip = client_ip(&headers);
+    let email_norm = payload.email.trim().to_ascii_lowercase();
+    let rl_key = format!("{ip}|{email_norm}");
+    state.check_login_rate_limit(&rl_key).await?;
+
+    let Some((user, hash)) = state.repo.get_user_by_email(&email_norm).await? else {
+        state.record_login_failure(&rl_key).await;
         return Err(ApiError(CoreError::Unauthorized(
             "invalid email or password".into(),
         )));
     };
     if hash.is_empty() || !AuthService::verify_password(&payload.password, &hash) {
+        state.record_login_failure(&rl_key).await;
         return Err(ApiError(CoreError::Unauthorized(
             "invalid email or password".into(),
         )));
     }
+    if user.disabled {
+        return Err(ApiError(CoreError::Forbidden(
+            "account has been disabled by an administrator".into(),
+        )));
+    }
+    state.clear_login_failures(&rl_key).await;
     let token = state.auth.issue_user_token(&user)?;
     Ok(Json(json!({ "token": token, "user": user })))
 }
@@ -477,17 +534,156 @@ async fn auth_me(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     Ok(Json(json!({
         "auth_required": state.auth_required,
+        "allow_register": state.allow_register,
+        "allow_guest_share": state.allow_guest_share,
         "user": {
             "id": auth.id,
             "email": auth.email,
             "display_name": auth.display_name,
             "color": auth.color,
+            "is_admin": auth.is_admin,
             "is_guest": auth.is_guest,
         }
     })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ChangePasswordPayload {
+    current_password: String,
+    new_password: String,
+}
+
+async fn change_password(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<ChangePasswordPayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = resolve_auth(&state, &headers, None).await?;
+    if auth.is_guest || auth.id == state.local_user.id {
+        return Err(ApiError(CoreError::Forbidden(
+            "only registered accounts can change passwords".into(),
+        )));
+    }
+    let Some((_, current_hash)) = state.repo.get_user_by_email(&auth.email).await? else {
+        return Err(ApiError(CoreError::NotFound("account not found".into())));
+    };
+    if !AuthService::verify_password(&payload.current_password, &current_hash) {
+        return Err(ApiError(CoreError::Unauthorized(
+            "current password is incorrect".into(),
+        )));
+    }
+    let new_hash = AuthService::hash_password(&payload.new_password)?;
+    let updated = state.repo.update_own_password(&auth.id, &new_hash).await?;
+    let token = state.auth.issue_user_token(&updated)?;
+    Ok(Json(json!({ "token": token, "user": updated })))
+}
+
+// ----------------------------------------------------------------------
+// Admin User Provisioning Endpoints
+// ----------------------------------------------------------------------
+
+async fn admin_list_users(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = resolve_auth(&state, &headers, None).await?;
+    require_admin(&auth)?;
+    let users = state.repo.list_users_with_stats().await?;
+    let active_ws_rooms = state.collab.room_count().await;
+    let total_users = users.len();
+    Ok(Json(json!({
+        "users": users,
+        "stats": {
+            "total_users": total_users,
+            "active_ws_rooms": active_ws_rooms,
+            "max_concurrent_compiles": state.max_concurrent_compiles,
+            "available_compile_slots": state.compile_semaphore.available_permits(),
+        }
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminCreateUserPayload {
+    email: String,
+    display_name: String,
+    password: String,
+    #[serde(default)]
+    is_admin: bool,
+}
+
+async fn admin_create_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<AdminCreateUserPayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = resolve_auth(&state, &headers, None).await?;
+    require_admin(&auth)?;
+    let hash = AuthService::hash_password(&payload.password)?;
+    let user = state
+        .repo
+        .create_user_with_role(&payload.email, &payload.display_name, &hash, payload.is_admin)
+        .await?;
+    Ok((StatusCode::CREATED, Json(user)))
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminUpdateUserPayload {
+    display_name: Option<String>,
+    is_admin: Option<bool>,
+    disabled: Option<bool>,
+    password: Option<String>,
+    #[serde(default)]
+    revoke_sessions: bool,
+}
+
+async fn admin_update_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+    Json(payload): Json<AdminUpdateUserPayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = resolve_auth(&state, &headers, None).await?;
+    require_admin(&auth)?;
+    if user_id == auth.id && (payload.disabled == Some(true) || payload.is_admin == Some(false)) {
+        return Err(ApiError(CoreError::BadRequest(
+            "cannot disable or remove admin role from your own account".into(),
+        )));
+    }
+    let new_hash = match payload.password.as_deref().filter(|p| !p.is_empty()) {
+        Some(p) => Some(AuthService::hash_password(p)?),
+        None => None,
+    };
+    let updated = state
+        .repo
+        .admin_update_user(
+            &user_id,
+            payload.display_name.as_deref(),
+            payload.is_admin,
+            payload.disabled,
+            new_hash.as_deref(),
+            payload.revoke_sessions,
+        )
+        .await?;
+    Ok(Json(updated))
+}
+
+async fn admin_delete_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = resolve_auth(&state, &headers, None).await?;
+    require_admin(&auth)?;
+    if user_id == auth.id {
+        return Err(ApiError(CoreError::BadRequest(
+            "cannot delete your own admin account".into(),
+        )));
+    }
+    state.repo.admin_delete_user(&user_id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ----------------------------------------------------------------------
@@ -498,7 +694,7 @@ async fn list_projects(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     if auth.is_guest {
         if let Some(ref st) = auth.share_token {
             if let Some(link) = state.repo.get_share_link_by_token(st).await? {
@@ -610,7 +806,7 @@ async fn create_project(
     headers: HeaderMap,
     Json(payload): Json<CreateProjectPayload>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     if auth.is_guest {
         return Err(ApiError(CoreError::Forbidden(
             "guest accounts cannot create new projects".into(),
@@ -633,7 +829,7 @@ async fn get_project(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     let share = extract_share_token(&headers, None);
     let role = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
     let mut project = state.repo.get_project(&id).await?;
@@ -658,7 +854,7 @@ async fn update_project(
     Path(id): Path<String>,
     Json(payload): Json<UpdateProjectPayload>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     let share = extract_share_token(&headers, None);
     let role = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
     require_edit(role)?;
@@ -748,7 +944,7 @@ async fn delete_project(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     let share = extract_share_token(&headers, None);
     let role = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
     require_manage(role)?;
@@ -771,7 +967,7 @@ async fn list_members(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     let share = extract_share_token(&headers, None);
     let _ = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
     let members = state.repo.list_project_members(&id).await?;
@@ -791,7 +987,7 @@ async fn add_member(
     Path(id): Path<String>,
     Json(payload): Json<AddMemberPayload>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     let share = extract_share_token(&headers, None);
     let role = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
     require_manage(role)?;
@@ -815,7 +1011,7 @@ async fn remove_member(
     headers: HeaderMap,
     Path((id, user_id)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     let share = extract_share_token(&headers, None);
     let role = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
     require_manage(role)?;
@@ -829,7 +1025,7 @@ async fn list_share_links(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     let share = extract_share_token(&headers, None);
     let role = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
     require_manage(role)?;
@@ -853,7 +1049,7 @@ async fn create_share_link(
     Path(id): Path<String>,
     Json(payload): Json<CreateShareLinkPayload>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     let share = extract_share_token(&headers, None);
     let role = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
     require_manage(role)?;
@@ -870,7 +1066,7 @@ async fn revoke_share_link(
     headers: HeaderMap,
     Path((id, link_id)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     let share = extract_share_token(&headers, None);
     let role = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
     require_manage(role)?;
@@ -899,8 +1095,15 @@ async fn join_by_share_link(
     project.role = Some(link.role);
 
     let has_bearer = headers.get("authorization").is_some();
+    if !state.allow_guest_share && !has_bearer {
+        return Err(ApiError(CoreError::Forbidden(
+            "guest access is disabled; please sign in with an account issued by the administrator"
+                .into(),
+        )));
+    }
+
     if has_bearer {
-        let auth = resolve_auth(&state, &headers, None)?;
+        let auth = resolve_auth(&state, &headers, None).await?;
         if !auth.is_guest {
             let existing = state.repo.get_member_role(&project.id, &auth.id).await?;
             let final_role = match existing {
@@ -952,7 +1155,7 @@ async fn list_files(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     let share = extract_share_token(&headers, None);
     let _ = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
     state.repo.get_project(&id).await?;
@@ -980,7 +1183,7 @@ async fn read_file(
     Path(id): Path<String>,
     Query(query): Query<PathQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, query.token.as_deref())?;
+    let auth = resolve_auth(&state, &headers, query.token.as_deref()).await?;
     let share = extract_share_token(&headers, query.share.as_deref());
     let _ = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
     state.repo.get_project(&id).await?;
@@ -1000,7 +1203,7 @@ async fn read_raw(
     Path(id): Path<String>,
     Query(query): Query<PathQuery>,
 ) -> Result<Response, ApiError> {
-    let auth = resolve_auth(&state, &headers, query.token.as_deref())?;
+    let auth = resolve_auth(&state, &headers, query.token.as_deref()).await?;
     let share = extract_share_token(&headers, query.share.as_deref());
     let _ = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
     state.repo.get_project(&id).await?;
@@ -1027,7 +1230,7 @@ async fn write_file(
     Path(id): Path<String>,
     Json(payload): Json<WriteFilePayload>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     let share = extract_share_token(&headers, None);
     let role = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
     require_edit(role)?;
@@ -1064,7 +1267,7 @@ async fn create_folder(
     Path(id): Path<String>,
     Json(payload): Json<FolderPayload>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     let share = extract_share_token(&headers, None);
     let role = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
     require_edit(role)?;
@@ -1095,7 +1298,7 @@ async fn rename_entry(
     Path(id): Path<String>,
     Json(payload): Json<RenamePayload>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     let share = extract_share_token(&headers, None);
     let role = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
     require_edit(role)?;
@@ -1134,7 +1337,7 @@ async fn delete_file(
     Path(id): Path<String>,
     Query(query): Query<PathQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, query.token.as_deref())?;
+    let auth = resolve_auth(&state, &headers, query.token.as_deref()).await?;
     let share = extract_share_token(&headers, query.share.as_deref());
     let role = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
     require_edit(role)?;
@@ -1161,7 +1364,7 @@ async fn upload_files(
     Path(id): Path<String>,
     mut multipart: Multipart,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     let share = extract_share_token(&headers, None);
     let role = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
     require_edit(role)?;
@@ -1240,7 +1443,7 @@ async fn compile_project(
     Path(id): Path<String>,
     payload: Option<Json<CompileRequest>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     let share = extract_share_token(&headers, None);
     let role = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
     require_edit(role)?;
@@ -1267,6 +1470,11 @@ async fn compile_project(
 
     let src_dir = state.storage.src_dir(&id);
     let build_dir = state.storage.build_dir(&id);
+    let _compile_permit = state
+        .compile_semaphore
+        .acquire()
+        .await
+        .map_err(|_| CoreError::Other("compile queue closed".into()))?;
     let result = state
         .compiler
         .compile(&src_dir, &build_dir, &main_file, engine, req.clean)
@@ -1322,7 +1530,7 @@ async fn get_pdf(
     Query(query): Query<AuthQuery>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let auth = resolve_auth(&state, &headers, query.token.as_deref())?;
+    let auth = resolve_auth(&state, &headers, query.token.as_deref()).await?;
     let share = extract_share_token(&headers, query.share.as_deref());
     let _ = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
 
@@ -1348,7 +1556,7 @@ async fn get_log(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     let share = extract_share_token(&headers, None);
     let _ = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
 
@@ -1381,7 +1589,7 @@ async fn synctex_forward(
     Path(id): Path<String>,
     Json(payload): Json<SyncTexForwardPayload>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     let share = extract_share_token(&headers, None);
     let _ = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
 
@@ -1411,7 +1619,7 @@ async fn synctex_inverse(
     Path(id): Path<String>,
     Json(payload): Json<SyncTexInversePayload>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     let share = extract_share_token(&headers, None);
     let _ = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
 
@@ -1434,7 +1642,7 @@ async fn export_zip(
     Query(query): Query<AuthQuery>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let auth = resolve_auth(&state, &headers, query.token.as_deref())?;
+    let auth = resolve_auth(&state, &headers, query.token.as_deref()).await?;
     let share = extract_share_token(&headers, query.share.as_deref());
     let _ = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
 
@@ -1479,7 +1687,7 @@ async fn list_snapshots(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     let share = extract_share_token(&headers, None);
     let _ = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
 
@@ -1498,7 +1706,7 @@ async fn create_snapshot(
     Path(id): Path<String>,
     payload: Option<Json<CreateSnapshotPayload>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     let share = extract_share_token(&headers, None);
     let role = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
     require_edit(role)?;
@@ -1533,7 +1741,7 @@ async fn list_snapshot_files(
     headers: HeaderMap,
     Path((id, snap_id)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     let share = extract_share_token(&headers, None);
     let _ = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
 
@@ -1553,7 +1761,7 @@ async fn diff_snapshot(
     Path((id, snap_id)): Path<(String, String)>,
     Query(query): Query<DiffQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     let share = extract_share_token(&headers, None);
     let _ = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
 
@@ -1583,7 +1791,7 @@ async fn restore_snapshot(
     Path((id, snap_id)): Path<(String, String)>,
     payload: Option<Json<RestorePayload>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     let share = extract_share_token(&headers, None);
     let role = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
     require_edit(role)?;
@@ -1653,7 +1861,7 @@ async fn list_comments(
     Path(id): Path<String>,
     Query(query): Query<CommentsQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     let share = extract_share_token(&headers, None);
     let _ = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
 
@@ -1679,7 +1887,7 @@ async fn create_comment(
     Path(id): Path<String>,
     Json(payload): Json<CreateCommentPayload>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     let share = extract_share_token(&headers, None);
     let role = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
     require_edit(role)?;
@@ -1721,7 +1929,7 @@ async fn reply_comment(
     Path((id, thread_id)): Path<(String, String)>,
     Json(payload): Json<ReplyCommentPayload>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     let share = extract_share_token(&headers, None);
     let role = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
     require_edit(role)?;
@@ -1759,7 +1967,7 @@ async fn update_comment(
     Path((id, thread_id)): Path<(String, String)>,
     Json(payload): Json<UpdateCommentPayload>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     let share = extract_share_token(&headers, None);
     let role = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
     require_edit(role)?;
@@ -1784,7 +1992,7 @@ async fn delete_comment(
     headers: HeaderMap,
     Path((id, thread_id)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth = resolve_auth(&state, &headers, None)?;
+    let auth = resolve_auth(&state, &headers, None).await?;
     let share = extract_share_token(&headers, None);
     let role = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
     require_edit(role)?;

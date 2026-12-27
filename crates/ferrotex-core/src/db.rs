@@ -1,8 +1,9 @@
 use crate::auth::pick_user_color;
 use crate::error::CoreError;
 use crate::models::{
-    CommentMessage, CommentThread, CompileResult, CompilerEngine, Project, ProjectMember,
-    ProjectRole, ShareLink, SnapshotFileMeta, SnapshotFileRecord, SnapshotSummary, User,
+    AdminUserSummary, CommentMessage, CommentThread, CompileResult, CompilerEngine, Project,
+    ProjectMember, ProjectRole, ShareLink, SnapshotFileMeta, SnapshotFileRecord, SnapshotSummary,
+    User,
 };
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
@@ -26,12 +27,16 @@ impl ProjectRepository {
             .filename(db_path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(std::time::Duration::from_secs(10))
             .foreign_keys(true);
 
         let pool = SqlitePoolOptions::new()
-            .max_connections(8)
+            .max_connections(16)
             .connect_with(options)
             .await?;
+
+        let _ = sqlx::query("PRAGMA synchronous = NORMAL").execute(&pool).await;
+        let _ = sqlx::query("PRAGMA cache_size = -16000").execute(&pool).await;
 
         let repo = Self { pool };
         repo.migrate().await?;
@@ -183,6 +188,32 @@ impl ProjectRepository {
                 .execute(&self.pool)
                 .await?;
         }
+
+        // Incremental migration: add admin/disable/token_version columns to `users`.
+        let user_cols = sqlx::query("PRAGMA table_info(users)")
+            .fetch_all(&self.pool)
+            .await?;
+        let has_col = |target: &str| {
+            user_cols.iter().any(|row| {
+                row.try_get::<String, _>("name")
+                    .is_ok_and(|name| name == target)
+            })
+        };
+        if !has_col("is_admin") {
+            sqlx::query("ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0")
+                .execute(&self.pool)
+                .await?;
+        }
+        if !has_col("disabled") {
+            sqlx::query("ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0")
+                .execute(&self.pool)
+                .await?;
+        }
+        if !has_col("token_version") {
+            sqlx::query("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1")
+                .execute(&self.pool)
+                .await?;
+        }
         Ok(())
     }
 
@@ -227,6 +258,9 @@ impl ProjectRepository {
             email: row.get("email"),
             display_name: row.get("display_name"),
             color: row.get("color"),
+            is_admin: row.try_get::<i64, _>("is_admin").unwrap_or(0) != 0,
+            disabled: row.try_get::<i64, _>("disabled").unwrap_or(0) != 0,
+            token_version: row.try_get::<i64, _>("token_version").unwrap_or(1),
             created_at: Self::parse_dt(&created_str),
         }
     }
@@ -469,12 +503,15 @@ impl ProjectRepository {
             email: email.to_string(),
             display_name: "Local Author".to_string(),
             color: pick_user_color(email),
+            is_admin: false,
+            disabled: false,
+            token_version: 1,
             created_at: Utc::now(),
         };
         sqlx::query(
             r#"
-            INSERT OR IGNORE INTO users (id, email, display_name, password_hash, color, created_at)
-            VALUES (?, ?, ?, '', ?, ?)
+            INSERT OR IGNORE INTO users (id, email, display_name, password_hash, color, is_admin, disabled, token_version, created_at)
+            VALUES (?, ?, ?, '', ?, 0, 0, 1, ?)
             "#,
         )
         .bind(&user.id)
@@ -493,6 +530,17 @@ impl ProjectRepository {
         email: &str,
         display_name: &str,
         password_hash: &str,
+    ) -> Result<User, CoreError> {
+        self.create_user_with_role(email, display_name, password_hash, false)
+            .await
+    }
+
+    pub async fn create_user_with_role(
+        &self,
+        email: &str,
+        display_name: &str,
+        password_hash: &str,
+        is_admin: bool,
     ) -> Result<User, CoreError> {
         let normalized_email = email.trim().to_ascii_lowercase();
         if normalized_email.is_empty() || !normalized_email.contains('@') {
@@ -513,13 +561,16 @@ impl ProjectRepository {
             email: normalized_email.clone(),
             display_name: name.to_string(),
             color: pick_user_color(&normalized_email),
+            is_admin,
+            disabled: false,
+            token_version: 1,
             created_at: Utc::now(),
         };
 
         sqlx::query(
             r#"
-            INSERT INTO users (id, email, display_name, password_hash, color, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO users (id, email, display_name, password_hash, color, is_admin, disabled, token_version, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?)
             "#,
         )
         .bind(&user.id)
@@ -527,6 +578,7 @@ impl ProjectRepository {
         .bind(&user.display_name)
         .bind(password_hash)
         .bind(&user.color)
+        .bind(if is_admin { 1i64 } else { 0i64 })
         .bind(user.created_at.to_rfc3339())
         .execute(&self.pool)
         .await?;
@@ -537,7 +589,7 @@ impl ProjectRepository {
     pub async fn get_user_by_email(&self, email: &str) -> Result<Option<(User, String)>, CoreError> {
         let normalized = email.trim().to_ascii_lowercase();
         let row = sqlx::query(
-            "SELECT id, email, display_name, password_hash, color, created_at FROM users WHERE email = ?",
+            "SELECT id, email, display_name, password_hash, color, is_admin, disabled, token_version, created_at FROM users WHERE email = ?",
         )
         .bind(normalized)
         .fetch_optional(&self.pool)
@@ -553,7 +605,7 @@ impl ProjectRepository {
 
     pub async fn get_user_by_id(&self, id: &str) -> Result<User, CoreError> {
         let row = sqlx::query(
-            "SELECT id, email, display_name, color, created_at FROM users WHERE id = ?",
+            "SELECT id, email, display_name, color, is_admin, disabled, token_version, created_at FROM users WHERE id = ?",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -561,6 +613,180 @@ impl ProjectRepository {
         .ok_or_else(|| CoreError::NotFound(format!("user {id}")))?;
 
         Ok(Self::row_to_user(&row))
+    }
+
+    pub async fn get_user_auth_state(&self, id: &str) -> Result<Option<(bool, bool, i64)>, CoreError> {
+        let row = sqlx::query(
+            "SELECT is_admin, disabled, token_version FROM users WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| {
+            (
+                r.get::<i64, _>("is_admin") != 0,
+                r.get::<i64, _>("disabled") != 0,
+                r.get::<i64, _>("token_version"),
+            )
+        }))
+    }
+
+    pub async fn list_users_with_stats(&self) -> Result<Vec<AdminUserSummary>, CoreError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT u.id, u.email, u.display_name, u.color, u.is_admin, u.disabled, u.created_at,
+                   COUNT(pm.project_id) AS project_count
+            FROM users u
+            LEFT JOIN project_members pm ON pm.user_id = u.id
+            WHERE u.id != 'local-user'
+            GROUP BY u.id
+            ORDER BY u.is_admin DESC, u.created_at ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let created_str: String = r.get("created_at");
+                AdminUserSummary {
+                    id: r.get("id"),
+                    email: r.get("email"),
+                    display_name: r.get("display_name"),
+                    color: r.get("color"),
+                    is_admin: r.get::<i64, _>("is_admin") != 0,
+                    disabled: r.get::<i64, _>("disabled") != 0,
+                    project_count: r.get::<i64, _>("project_count"),
+                    created_at: Self::parse_dt(&created_str),
+                }
+            })
+            .collect())
+    }
+
+    async fn count_active_admins(&self) -> Result<i64, CoreError> {
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS cnt FROM users WHERE is_admin = 1 AND disabled = 0 AND id != 'local-user'",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.get::<i64, _>("cnt"))
+    }
+
+    pub async fn admin_update_user(
+        &self,
+        id: &str,
+        display_name: Option<&str>,
+        is_admin: Option<bool>,
+        disabled: Option<bool>,
+        new_password_hash: Option<&str>,
+        revoke_sessions: bool,
+    ) -> Result<User, CoreError> {
+        if id == "local-user" {
+            return Err(CoreError::Forbidden("cannot modify local system user".into()));
+        }
+        let existing = self.get_user_by_id(id).await?;
+        let next_name = display_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&existing.display_name)
+            .to_string();
+        let next_admin = is_admin.unwrap_or(existing.is_admin);
+        let next_disabled = disabled.unwrap_or(existing.disabled);
+
+        if existing.is_admin && !existing.disabled && (!next_admin || next_disabled) {
+            let active_admins = self.count_active_admins().await?;
+            if active_admins <= 1 {
+                return Err(CoreError::BadRequest(
+                    "cannot disable or demote the last active admin account".into(),
+                ));
+            }
+        }
+
+        let bump_tv = revoke_sessions || new_password_hash.is_some() || next_disabled;
+        let next_tv = if bump_tv {
+            existing.token_version + 1
+        } else {
+            existing.token_version
+        };
+
+        if let Some(hash) = new_password_hash {
+            sqlx::query(
+                "UPDATE users SET display_name = ?, is_admin = ?, disabled = ?, password_hash = ?, token_version = ? WHERE id = ?",
+            )
+            .bind(&next_name)
+            .bind(if next_admin { 1i64 } else { 0i64 })
+            .bind(if next_disabled { 1i64 } else { 0i64 })
+            .bind(hash)
+            .bind(next_tv)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        } else {
+            sqlx::query(
+                "UPDATE users SET display_name = ?, is_admin = ?, disabled = ?, token_version = ? WHERE id = ?",
+            )
+            .bind(&next_name)
+            .bind(if next_admin { 1i64 } else { 0i64 })
+            .bind(if next_disabled { 1i64 } else { 0i64 })
+            .bind(next_tv)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        }
+
+        self.get_user_by_id(id).await
+    }
+
+    pub async fn admin_delete_user(&self, id: &str) -> Result<(), CoreError> {
+        if id == "local-user" {
+            return Err(CoreError::Forbidden("cannot delete local system user".into()));
+        }
+        let existing = self.get_user_by_id(id).await?;
+        if existing.is_admin && !existing.disabled && self.count_active_admins().await? <= 1 {
+            return Err(CoreError::BadRequest(
+                "cannot delete the last active admin account".into(),
+            ));
+        }
+        sqlx::query("DELETE FROM users WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn update_own_password(
+        &self,
+        id: &str,
+        new_password_hash: &str,
+    ) -> Result<User, CoreError> {
+        sqlx::query(
+            "UPDATE users SET password_hash = ?, token_version = token_version + 1 WHERE id = ?",
+        )
+        .bind(new_password_hash)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        self.get_user_by_id(id).await
+    }
+
+    pub async fn bootstrap_admin_user(
+        &self,
+        email: &str,
+        display_name: &str,
+        password_hash: &str,
+    ) -> Result<User, CoreError> {
+        if let Some((existing, _)) = self.get_user_by_email(email).await? {
+            sqlx::query(
+                "UPDATE users SET is_admin = 1, disabled = 0 WHERE id = ?",
+            )
+            .bind(&existing.id)
+            .execute(&self.pool)
+            .await?;
+            return self.get_user_by_id(&existing.id).await;
+        }
+        self.create_user_with_role(email, display_name, password_hash, true)
+            .await
     }
 
     // ------------------------------------------------------------------

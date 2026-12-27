@@ -6,8 +6,31 @@ export interface User {
   email: string;
   display_name: string;
   color: string;
+  is_admin?: boolean;
+  disabled?: boolean;
   is_guest?: boolean;
   created_at?: string;
+}
+
+export interface AdminUserSummary {
+  id: string;
+  email: string;
+  display_name: string;
+  color: string;
+  is_admin: boolean;
+  disabled: boolean;
+  project_count: number;
+  created_at: string;
+}
+
+export interface AdminUsersResponse {
+  users: AdminUserSummary[];
+  stats: {
+    total_users: number;
+    active_ws_rooms: number;
+    max_concurrent_compiles: number;
+    available_compile_slots: number;
+  };
 }
 
 export interface Project {
@@ -174,6 +197,8 @@ export interface HealthInfo {
   status: string;
   version: string;
   auth_required: boolean;
+  allow_register?: boolean;
+  allow_guest_share?: boolean;
   local_fs_enabled?: boolean;
   default_data_dir?: string;
   compiler_backend: string;

@@ -17,6 +17,9 @@ pub enum CoreError {
     #[error("forbidden: {0}")]
     Forbidden(String),
 
+    #[error("too many requests: {0}")]
+    TooManyRequests(String),
+
     #[error("bad request: {0}")]
     BadRequest(String),
 

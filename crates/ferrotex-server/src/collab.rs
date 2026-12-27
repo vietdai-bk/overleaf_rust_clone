@@ -442,6 +442,20 @@ impl CollabHub {
         let mut rooms = self.rooms.write().await;
         rooms.remove(&(project_id.to_string(), rel_path.to_string()));
     }
+
+    pub async fn room_count(&self) -> usize {
+        self.rooms.read().await.len()
+    }
+
+    /// Flushes dirty rooms and evicts idle CRDT rooms with no active WebSocket subscribers
+    /// to keep RAM usage minimal on small VPS instances.
+    pub async fn evict_idle_rooms(&self, storage: &ProjectStorage) -> usize {
+        self.flush_all_dirty(storage).await;
+        let mut rooms = self.rooms.write().await;
+        let before = rooms.len();
+        rooms.retain(|_, room| room.tx.receiver_count() > 0 || room.is_dirty());
+        before.saturating_sub(rooms.len())
+    }
 }
 
 #[cfg(test)]
