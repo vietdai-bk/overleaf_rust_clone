@@ -395,6 +395,82 @@ select:focus-visible {
   font-weight: 500;
 }
 
+.tree-row.dragging {
+  opacity: 0.45;
+}
+
+.tree-row.drop-target {
+  background: var(--accent-soft);
+  outline: 1.5px solid var(--accent-primary);
+  outline-offset: -1.5px;
+  color: var(--ink-primary);
+}
+
+.tree-root-drop-hint {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin: 2px 6px 6px;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--border-strong);
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.tree-root-drop-hint.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-primary);
+  color: var(--accent-primary);
+}
+
+.tree-context-menu {
+  position: fixed;
+  z-index: 1200;
+  min-width: 186px;
+  padding: 5px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.tree-context-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  font-size: 12.5px;
+  color: var(--ink-primary);
+  text-align: left;
+  transition: background 100ms ease;
+}
+
+.tree-context-item:hover {
+  background: var(--bg-hover);
+}
+
+.tree-context-item.danger {
+  color: var(--status-error);
+}
+
+.tree-context-item.danger:hover {
+  background: var(--status-error-bg);
+}
+
+.tree-context-sep {
+  height: 1px;
+  background: var(--border-hairline);
+  margin: 4px 6px;
+}
+
 .tree-name {
   flex: 1;
   min-width: 0;

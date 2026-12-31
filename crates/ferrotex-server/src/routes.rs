@@ -103,7 +103,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/projects/{id}/rename", post(rename_entry))
         .route(
             "/projects/{id}/upload",
-            post(upload_files).layer(DefaultBodyLimit::max(50 * 1024 * 1024)),
+            post(upload_files).layer(DefaultBodyLimit::max(100 * 1024 * 1024)),
         )
         // Compile & Preview
         .route("/projects/{id}/compile", post(compile_project))
@@ -1305,17 +1305,27 @@ async fn rename_entry(
 
     let project = state.repo.get_project(&id).await?;
     let old_norm = ferrotex_core::normalize_display_path(&sanitize_rel_path(&payload.from)?);
-    let _ = state.collab.flush_room(&id, &old_norm, &state.storage).await;
+    let _ = state.collab.flush_prefix(&id, &old_norm, &state.storage).await;
     let new_path = state
         .storage
         .rename_path(&id, &payload.from, &payload.to)
         .await?;
     state.collab.rename_doc_room(&id, &old_norm, &new_path).await;
 
-    if project.main_file == old_norm {
+    let old_prefix = format!("{old_norm}/");
+    let updated_main_file = if project.main_file == old_norm {
+        Some(new_path.clone())
+    } else {
+        project
+            .main_file
+            .strip_prefix(&old_prefix)
+            .map(|rest| format!("{new_path}/{rest}"))
+    };
+
+    if let Some(ref new_main) = updated_main_file {
         let _ = state
             .repo
-            .update_project(&id, None, Some(&new_path), None, None)
+            .update_project(&id, None, Some(new_main), None, None)
             .await;
     } else {
         let _ = state.repo.touch_project(&id).await;
@@ -1328,7 +1338,10 @@ async fn rename_entry(
             },
         )
         .await;
-    Ok(Json(json!({ "path": new_path })))
+    Ok(Json(json!({
+        "path": new_path,
+        "main_file": updated_main_file.unwrap_or(project.main_file),
+    })))
 }
 
 async fn delete_file(
@@ -1371,6 +1384,8 @@ async fn upload_files(
 
     state.repo.get_project(&id).await?;
     let mut target_dir: Option<String> = None;
+    let mut empty_dirs: Vec<String> = Vec::new();
+    let mut pending_rel_path: Option<String> = None;
     let mut pending: Vec<(String, Vec<u8>)> = Vec::new();
 
     while let Some(field) = multipart
@@ -1384,34 +1399,90 @@ async fn upload_files(
                 .text()
                 .await
                 .map_err(|e| CoreError::Other(e.to_string()))?;
-            let trimmed = txt.trim();
+            let trimmed = txt.trim().trim_matches('/');
             if !trimmed.is_empty() {
-                target_dir = Some(trimmed.trim_end_matches('/').to_string());
+                target_dir = Some(ferrotex_core::normalize_display_path(&sanitize_rel_path(
+                    trimmed,
+                )?));
             }
+            continue;
+        }
+        if name == "empty_dir" {
+            let txt = field
+                .text()
+                .await
+                .map_err(|e| CoreError::Other(e.to_string()))?;
+            let trimmed = txt.trim().trim_matches('/');
+            if !trimmed.is_empty() {
+                empty_dirs.push(trimmed.replace('\\', "/"));
+            }
+            continue;
+        }
+        if name == "path" {
+            let txt = field
+                .text()
+                .await
+                .map_err(|e| CoreError::Other(e.to_string()))?;
+            let trimmed = txt.trim().trim_start_matches('/');
+            pending_rel_path = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.replace('\\', "/"))
+            };
             continue;
         }
         let file_name = field
             .file_name()
             .map(|s| s.to_string())
             .unwrap_or_default();
-        if file_name.is_empty() {
+        let override_rel = pending_rel_path.take();
+        if file_name.is_empty() && override_rel.is_none() {
             continue;
         }
+        let resolved_name = override_rel
+            .filter(|s| !s.is_empty())
+            .unwrap_or(file_name)
+            .replace('\\', "/");
         let bytes = field
             .bytes()
             .await
             .map_err(|e| CoreError::Other(e.to_string()))?;
-        pending.push((file_name, bytes.to_vec()));
+        pending.push((resolved_name, bytes.to_vec()));
+    }
+
+    let mut created_dirs = Vec::new();
+    for raw_dir in empty_dirs {
+        let clean_dir = ferrotex_core::normalize_display_path(&sanitize_rel_path(&raw_dir)?);
+        if clean_dir.split('/').any(|seg| seg == ".git") {
+            continue;
+        }
+        let full_dir = match &target_dir {
+            Some(dir) => format!("{dir}/{clean_dir}"),
+            None => clean_dir,
+        };
+        let created = state.storage.create_dir(&id, &full_dir).await?;
+        created_dirs.push(created);
     }
 
     let mut uploaded = Vec::new();
-    for (file_name, bytes) in pending {
-        let base_name = file_name.replace('\\', "/");
+    for (rel_name, bytes) in pending {
+        let clean_rel = ferrotex_core::normalize_display_path(&sanitize_rel_path(&rel_name)?);
+        if clean_rel.split('/').any(|seg| seg == ".git") {
+            continue;
+        }
         let rel = match &target_dir {
-            Some(dir) => format!("{dir}/{base_name}"),
-            None => base_name,
+            Some(dir) => format!("{dir}/{clean_rel}"),
+            None => clean_rel,
         };
         let saved = state.storage.write_binary_file(&id, &rel, &bytes).await?;
+        if !ProjectStorage::is_binary_extension(StdPath::new(&saved)) {
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                state
+                    .collab
+                    .replace_doc_content(&id, &saved, text, &state.storage)
+                    .await;
+            }
+        }
         uploaded.push(saved);
     }
 
@@ -1424,7 +1495,10 @@ async fn upload_files(
             },
         )
         .await;
-    Ok(Json(json!({ "uploaded": uploaded })))
+    Ok(Json(json!({
+        "uploaded": uploaded,
+        "created_dirs": created_dirs,
+    })))
 }
 
 // ----------------------------------------------------------------------

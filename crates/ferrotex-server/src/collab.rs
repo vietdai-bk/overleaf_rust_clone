@@ -426,21 +426,72 @@ impl CollabHub {
         }
     }
 
+    pub async fn flush_prefix(
+        &self,
+        project_id: &str,
+        prefix: &str,
+        storage: &ProjectStorage,
+    ) -> Result<usize, CoreError> {
+        let child_prefix = format!("{prefix}/");
+        let targets: Vec<(String, Arc<DocRoom>)> = {
+            let rooms = self.rooms.read().await;
+            rooms
+                .iter()
+                .filter(|((pid, path), room)| {
+                    pid == project_id
+                        && room.is_dirty()
+                        && (path == prefix || path.starts_with(&child_prefix))
+                })
+                .map(|((_, path), room)| (path.clone(), room.clone()))
+                .collect()
+        };
+        let mut flushed = 0usize;
+        for (path, room) in targets {
+            let text = room.current_text().await;
+            let state_bytes = room.encode_full_state().await;
+            storage.write_text_file(project_id, &path, &text).await?;
+            let _ = write_crdt_state(&crdt_state_path(storage, project_id, &path), &state_bytes).await;
+            room.clear_dirty();
+            flushed += 1;
+        }
+        Ok(flushed)
+    }
+
     pub async fn close_project_rooms(&self, project_id: &str) {
         let mut rooms = self.rooms.write().await;
         rooms.retain(|(pid, _), _| pid != project_id);
     }
 
     pub async fn rename_doc_room(&self, project_id: &str, from_path: &str, to_path: &str) {
+        let child_prefix = format!("{from_path}/");
         let mut rooms = self.rooms.write().await;
-        if let Some(room) = rooms.remove(&(project_id.to_string(), from_path.to_string())) {
-            rooms.insert((project_id.to_string(), to_path.to_string()), room);
+        let matching: Vec<(String, String)> = rooms
+            .keys()
+            .filter_map(|(pid, path)| {
+                if pid != project_id {
+                    return None;
+                }
+                if path == from_path {
+                    Some((path.clone(), to_path.to_string()))
+                } else {
+                    path.strip_prefix(&child_prefix)
+                        .map(|rest| (path.clone(), format!("{to_path}/{rest}")))
+                }
+            })
+            .collect();
+        for (old_p, new_p) in matching {
+            if let Some(room) = rooms.remove(&(project_id.to_string(), old_p)) {
+                rooms.insert((project_id.to_string(), new_p), room);
+            }
         }
     }
 
     pub async fn remove_doc_room(&self, project_id: &str, rel_path: &str) {
+        let child_prefix = format!("{rel_path}/");
         let mut rooms = self.rooms.write().await;
-        rooms.remove(&(project_id.to_string(), rel_path.to_string()));
+        rooms.retain(|(pid, path), _| {
+            !(pid == project_id && (path == rel_path || path.starts_with(&child_prefix)))
+        });
     }
 
     pub async fn room_count(&self) -> usize {

@@ -20,6 +20,11 @@ import type {
 const TOKEN_KEY = 'ferrotex-token';
 const SHARE_KEY = 'ferrotex-share-token';
 
+export interface UploadFileItem {
+  file: File;
+  relativePath?: string;
+}
+
 export function getAuthToken(): string | null {
   return localStorage.getItem(TOKEN_KEY);
 }
@@ -303,7 +308,11 @@ export const api = {
     });
   },
 
-  renameEntry(id: string, from: string, to: string): Promise<{ path: string }> {
+  renameEntry(
+    id: string,
+    from: string,
+    to: string,
+  ): Promise<{ path: string; main_file?: string }> {
     return request(`/api/projects/${id}/rename`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -316,10 +325,30 @@ export const api = {
     return request(`/api/projects/${id}/file?${q.toString()}`, { method: 'DELETE' });
   },
 
-  uploadFiles(id: string, files: File[], dir?: string): Promise<{ uploaded: string[] }> {
+  uploadFiles(
+    id: string,
+    files: Array<File | UploadFileItem>,
+    dir?: string,
+    emptyDirs?: string[],
+  ): Promise<{ uploaded: string[]; created_dirs?: string[] }> {
     const form = new FormData();
-    if (dir) form.append('dir', dir);
-    for (const file of files) {
+    const cleanDir = dir?.trim().replace(/^\/+|\/+$/g, '');
+    if (cleanDir) form.append('dir', cleanDir);
+    if (emptyDirs) {
+      for (const emptyDir of emptyDirs) {
+        const cleaned = emptyDir.trim().replace(/^\/+|\/+$/g, '');
+        if (cleaned) form.append('empty_dir', cleaned);
+      }
+    }
+    for (const entry of files) {
+      const file = entry instanceof File ? entry : entry.file;
+      const rel =
+        entry instanceof File
+          ? (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name
+          : entry.relativePath ||
+            (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
+            file.name;
+      form.append('path', rel);
       form.append('file', file, file.name);
     }
     return request(`/api/projects/${id}/upload`, {

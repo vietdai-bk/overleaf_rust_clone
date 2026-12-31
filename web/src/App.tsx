@@ -828,17 +828,27 @@ export function App() {
                 const res = await api.renameEntry(activeProject.id, from, to);
                 const list = await api.listFiles(activeProject.id);
                 setFiles(list);
-                if (activePath === from) setActivePath(res.path);
+                const remap = (p: string): string => {
+                  if (p === from) return res.path;
+                  if (p.startsWith(`${from}/`)) return `${res.path}/${p.slice(from.length + 1)}`;
+                  return p;
+                };
+                if (activePath) {
+                  const nextActive = remap(activePath);
+                  if (nextActive !== activePath) setActivePath(nextActive);
+                }
                 setFileCache((prev) => {
-                  const next = { ...prev };
-                  if (next[from] !== undefined) {
-                    next[res.path] = next[from];
-                    delete next[from];
+                  const next: Record<string, string> = {};
+                  for (const [k, v] of Object.entries(prev)) {
+                    next[remap(k)] = v;
                   }
                   return next;
                 });
-                if (activeProject.main_file === from) {
-                  setActiveProject({ ...activeProject, main_file: res.path });
+                const nextMain = res.main_file ?? remap(activeProject.main_file);
+                if (nextMain !== activeProject.main_file) {
+                  const updated = { ...activeProject, main_file: nextMain };
+                  setActiveProject(updated);
+                  setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
                 }
               } catch (err) {
                 toast(err instanceof Error ? err.message : 'Failed to rename entry', true);
@@ -850,7 +860,7 @@ export function App() {
                 await api.deleteFile(activeProject.id, path);
                 const list = await api.listFiles(activeProject.id);
                 setFiles(list);
-                if (activePath === path) {
+                if (activePath === path || activePath?.startsWith(`${path}/`)) {
                   const nextFile = list.find((e) => !e.is_dir);
                   if (nextFile) await openFile(activeProject.id, nextFile.path, nextFile.is_binary);
                   else setActivePath(null);
@@ -859,12 +869,20 @@ export function App() {
                 toast(err instanceof Error ? err.message : 'Failed to delete entry', true);
               }
             }}
-            onUpload={async (dropped, dir) => {
+            onUpload={async (dropped, dir, emptyDirs) => {
               if (!activeProject || !canEdit) return;
               try {
-                const res = await api.uploadFiles(activeProject.id, dropped, dir);
+                const res = await api.uploadFiles(activeProject.id, dropped, dir, emptyDirs);
                 setFiles(await api.listFiles(activeProject.id));
-                toast(`Uploaded ${res.uploaded.length} file${res.uploaded.length === 1 ? '' : 's'}`);
+                const n = res.uploaded.length;
+                const d = res.created_dirs?.length ?? 0;
+                if (n > 0 && dir) {
+                  toast(`Uploaded ${n} file${n === 1 ? '' : 's'} into ${dir}/`);
+                } else if (n > 0) {
+                  toast(`Uploaded ${n} file${n === 1 ? '' : 's'}`);
+                } else if (d > 0) {
+                  toast(`Created ${d} folder${d === 1 ? '' : 's'}`);
+                }
               } catch (err) {
                 toast(err instanceof Error ? err.message : 'Upload failed', true);
               }

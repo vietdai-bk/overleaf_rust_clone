@@ -384,3 +384,170 @@ async fn hardened_auth_admin_provisioning_revocation_and_rate_limit() {
 
     handle.abort();
 }
+
+async fn http_multipart(
+    addr: std::net::SocketAddr,
+    path: &str,
+    boundary: &str,
+    body: &[u8],
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let header = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).await.unwrap();
+    stream.write_all(body).await.unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).await.unwrap();
+    let status_line = raw.lines().next().unwrap_or("");
+    let code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+    (code, body_str)
+}
+
+#[tokio::test]
+async fn upload_folder_nested_and_move_entries_via_rename() {
+    let data_tmp = tempfile::tempdir().unwrap();
+    let config = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        data_dir: data_tmp.path().to_path_buf(),
+        static_dir: None,
+        auth_required: false,
+        allow_register: true,
+        allow_guest_share: true,
+        cors_origin: None,
+        jwt_secret: None,
+        compiler_backend: "local".to_string(),
+        docker_image: "ferrotex-texlive:latest".to_string(),
+    };
+
+    let (addr, handle) = ferrotex_server::start_server(config).await.unwrap();
+
+    // Create a project.
+    let (code, body) = http_json(
+        addr,
+        "POST",
+        "/api/projects",
+        Some(json!({ "name": "Folder Upload Test", "template": "blank" })),
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let proj_id = serde_json::from_str::<Value>(&body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Multipart upload into `assets` with nested relative paths, empty_dir, and .git/HEAD (must skip .git).
+    let boundary = "----FerroTeXBoundaryTest";
+    let mut mp = Vec::new();
+    let push_text = |buf: &mut Vec<u8>, name: &str, val: &str| {
+        buf.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{val}\r\n"
+            )
+            .as_bytes(),
+        );
+    };
+    let push_file = |buf: &mut Vec<u8>, rel_path: &str, filename: &str, data: &[u8]| {
+        push_text(buf, "path", rel_path);
+        buf.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        buf.extend_from_slice(data);
+        buf.extend_from_slice(b"\r\n");
+    };
+
+    push_text(&mut mp, "dir", "assets");
+    push_text(&mut mp, "empty_dir", "imgs/empty_sub");
+    push_file(&mut mp, "imgs/fig1.png", "fig1.png", b"PNG1");
+    push_file(&mut mp, "imgs/sub/fig2.png", "fig2.png", b"PNG2");
+    push_file(&mut mp, ".git/HEAD", "HEAD", b"ref: refs/heads/main\n");
+    mp.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+
+    let (code, up_body) = http_multipart(
+        addr,
+        &format!("/api/projects/{proj_id}/upload"),
+        boundary,
+        &mp,
+    )
+    .await;
+    assert_eq!(code, 200, "upload failed: {up_body}");
+    let up_json: Value = serde_json::from_str(&up_body).unwrap();
+    let uploaded = up_json["uploaded"].as_array().unwrap();
+    assert_eq!(uploaded.len(), 2, "{up_body}");
+    assert!(uploaded.iter().any(|v| v == "assets/imgs/fig1.png"));
+    assert!(uploaded.iter().any(|v| v == "assets/imgs/sub/fig2.png"));
+    assert_eq!(up_json["created_dirs"], json!(["assets/imgs/empty_sub"]));
+
+    // 2. Verify file list includes empty_sub and excludes .git.
+    let (code, list_body) = http_json(addr, "GET", &format!("/api/projects/{proj_id}/files"), None).await;
+    assert_eq!(code, 200);
+    assert!(list_body.contains("assets/imgs/empty_sub"), "{list_body}");
+    assert!(list_body.contains("assets/imgs/fig1.png"), "{list_body}");
+    assert!(list_body.contains("assets/imgs/sub/fig2.png"), "{list_body}");
+    assert!(!list_body.contains(".git"), "{list_body}");
+
+    // 3. Create notes.tex at root and move it into `chapters/notes.tex`.
+    let (code, _) = http_json(
+        addr,
+        "PUT",
+        &format!("/api/projects/{proj_id}/file"),
+        Some(json!({ "path": "notes.tex", "content": "Hello notes" })),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let (code, ren_body) = http_json(
+        addr,
+        "POST",
+        &format!("/api/projects/{proj_id}/rename"),
+        Some(json!({ "from": "notes.tex", "to": "chapters/notes.tex" })),
+    )
+    .await;
+    assert_eq!(code, 200, "{ren_body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&ren_body).unwrap()["path"],
+        "chapters/notes.tex"
+    );
+
+    // 4. Move main.tex into `src_doc/main.tex` and set it as main, then move folder `src_doc` -> `paper/src_doc` and verify main_file updates automatically.
+    let (code, _) = http_json(
+        addr,
+        "POST",
+        &format!("/api/projects/{proj_id}/rename"),
+        Some(json!({ "from": "main.tex", "to": "src_doc/main.tex" })),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let (code, folder_ren_body) = http_json(
+        addr,
+        "POST",
+        &format!("/api/projects/{proj_id}/rename"),
+        Some(json!({ "from": "src_doc", "to": "paper/src_doc" })),
+    )
+    .await;
+    assert_eq!(code, 200, "{folder_ren_body}");
+    let folder_ren_json: Value = serde_json::from_str(&folder_ren_body).unwrap();
+    assert_eq!(folder_ren_json["path"], "paper/src_doc");
+    assert_eq!(folder_ren_json["main_file"], "paper/src_doc/main.tex");
+
+    // 5. Moving a folder into itself must fail with 400.
+    let (code, _) = http_json(
+        addr,
+        "POST",
+        &format!("/api/projects/{proj_id}/rename"),
+        Some(json!({ "from": "chapters", "to": "chapters/sub/chapters" })),
+    )
+    .await;
+    assert_eq!(code, 400);
+
+    handle.abort();
+}

@@ -284,10 +284,20 @@ impl ProjectStorage {
         to_rel: &str,
     ) -> Result<String, CoreError> {
         let src = self.src_dir(project_id);
-        let from = resolve_within(&src, from_rel)?;
-        let to = resolve_within(&src, to_rel)?;
+        let from_norm = normalize_display_path(&sanitize_rel_path(from_rel)?);
+        let to_norm = normalize_display_path(&sanitize_rel_path(to_rel)?);
+        if from_norm == to_norm {
+            return Ok(to_norm);
+        }
+        let from = resolve_within(&src, &from_norm)?;
+        let to = resolve_within(&src, &to_norm)?;
         if !from.exists() {
             return Err(CoreError::NotFound(from_rel.to_string()));
+        }
+        if from.is_dir() && to_norm.starts_with(&format!("{from_norm}/")) {
+            return Err(CoreError::BadRequest(format!(
+                "cannot move folder '{from_norm}' into itself"
+            )));
         }
         if to.exists() {
             return Err(CoreError::AlreadyExists(to_rel.to_string()));
@@ -296,7 +306,7 @@ impl ProjectStorage {
             tokio::fs::create_dir_all(parent).await?;
         }
         tokio::fs::rename(&from, &to).await?;
-        Ok(normalize_display_path(&sanitize_rel_path(to_rel)?))
+        Ok(to_norm)
     }
 
     pub async fn delete_path(&self, project_id: &str, rel: &str) -> Result<(), CoreError> {
