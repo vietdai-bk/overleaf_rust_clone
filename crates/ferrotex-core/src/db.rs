@@ -615,6 +615,95 @@ impl ProjectRepository {
         Ok(Self::row_to_user(&row))
     }
 
+    /// Searches active registered users by display name or email (Unicode case-insensitive),
+    /// optionally excluding users who are already members of `exclude_project_id`.
+    pub async fn search_active_users(
+        &self,
+        query: &str,
+        exclude_project_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<User>, CoreError> {
+        let rows = if let Some(pid) = exclude_project_id.filter(|s| !s.trim().is_empty()) {
+            sqlx::query(
+                r#"
+                SELECT u.id, u.email, u.display_name, u.color, u.is_admin, u.disabled, u.token_version, u.created_at
+                FROM users u
+                WHERE u.disabled = 0
+                  AND u.id != 'local-user'
+                  AND u.id NOT IN (SELECT user_id FROM project_members WHERE project_id = ?)
+                ORDER BY u.display_name ASC
+                "#,
+            )
+            .bind(pid)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                r#"
+                SELECT id, email, display_name, color, is_admin, disabled, token_version, created_at
+                FROM users
+                WHERE disabled = 0
+                  AND id != 'local-user'
+                ORDER BY display_name ASC
+                "#,
+            )
+            .fetch_all(&self.pool)
+            .await?
+        };
+
+        let needle = query.trim().to_lowercase();
+        let mut ranked: Vec<(u8, User)> = Vec::new();
+        for row in rows {
+            let user = Self::row_to_user(&row);
+            if needle.is_empty() {
+                ranked.push((3, user));
+                continue;
+            }
+            let name_lc = user.display_name.to_lowercase();
+            let email_lc = user.email.to_lowercase();
+            let rank = if name_lc == needle || email_lc == needle {
+                0
+            } else if name_lc.starts_with(&needle) || email_lc.starts_with(&needle) {
+                1
+            } else if name_lc.contains(&needle) || email_lc.contains(&needle) {
+                2
+            } else {
+                continue;
+            };
+            ranked.push((rank, user));
+        }
+
+        ranked.sort_by(|(ra, ua), (rb, ub)| {
+            ra.cmp(rb)
+                .then_with(|| ua.display_name.to_lowercase().cmp(&ub.display_name.to_lowercase()))
+        });
+
+        Ok(ranked.into_iter().take(limit).map(|(_, u)| u).collect())
+    }
+
+    pub async fn find_active_users_by_display_name(&self, name: &str) -> Result<Vec<User>, CoreError> {
+        let target = name.trim().to_lowercase();
+        if target.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            r#"
+            SELECT id, email, display_name, color, is_admin, disabled, token_version, created_at
+            FROM users
+            WHERE disabled = 0 AND id != 'local-user'
+            ORDER BY display_name ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| Self::row_to_user(&r))
+            .filter(|u| u.display_name.trim().to_lowercase() == target)
+            .collect())
+    }
+
     pub async fn get_user_auth_state(&self, id: &str) -> Result<Option<(bool, bool, i64)>, CoreError> {
         let row = sqlx::query(
             "SELECT is_admin, disabled, token_version FROM users WHERE id = ?",

@@ -12,6 +12,13 @@ export interface User {
   created_at?: string;
 }
 
+export interface UserSearchHit {
+  id: string;
+  email: string;
+  display_name: string;
+  color: string;
+}
+
 export interface AdminUserSummary {
   id: string;
   email: string;

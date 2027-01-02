@@ -67,6 +67,8 @@ pub fn api_router() -> Router<AppState> {
             "/admin/users/{user_id}",
             patch(admin_update_user).delete(admin_delete_user),
         )
+        // Registered user lookup for collaboration invites
+        .route("/users/search", get(search_users))
         // Share join & preview
         .route("/share/{token}/info", get(get_share_link_info))
         .route("/share/{token}/join", post(join_by_share_link))
@@ -976,8 +978,52 @@ async fn list_members(
 }
 
 #[derive(Debug, Deserialize)]
+struct UserSearchQuery {
+    q: Option<String>,
+    project_id: Option<String>,
+}
+
+async fn search_users(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<UserSearchQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = resolve_auth(&state, &headers, None).await?;
+    if auth.is_guest {
+        return Err(ApiError(CoreError::Forbidden(
+            "guest accounts cannot search users".into(),
+        )));
+    }
+    let users = state
+        .repo
+        .search_active_users(
+            query.q.as_deref().unwrap_or(""),
+            query.project_id.as_deref(),
+            10,
+        )
+        .await?;
+    let hits: Vec<_> = users
+        .into_iter()
+        .map(|u| {
+            json!({
+                "id": u.id,
+                "email": u.email,
+                "display_name": u.display_name,
+                "color": u.color,
+            })
+        })
+        .collect();
+    Ok(Json(hits))
+}
+
+#[derive(Debug, Deserialize)]
 struct AddMemberPayload {
-    email: String,
+    #[serde(default)]
+    user_id: Option<String>,
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
     #[serde(default)]
     role: ProjectRole,
 }
@@ -998,12 +1044,63 @@ async fn add_member(
             "cannot assign owner role via invite".into(),
         )));
     }
-    let Some((user, _)) = state.repo.get_user_by_email(&payload.email).await? else {
-        return Err(ApiError(CoreError::NotFound(format!(
-            "no user found with email {}",
-            payload.email.trim()
-        ))));
+
+    let user = if let Some(uid) = payload.user_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if uid == "local-user" {
+            return Err(ApiError(CoreError::NotFound(
+                "No registered account found.".into(),
+            )));
+        }
+        let u = state.repo.get_user_by_id(uid).await?;
+        if u.disabled {
+            return Err(ApiError(CoreError::BadRequest(
+                "Cannot invite a disabled account.".into(),
+            )));
+        }
+        u
+    } else {
+        let identifier = payload
+            .query
+            .as_deref()
+            .or(payload.email.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ApiError(CoreError::BadRequest(
+                    "Please enter a display name or email address.".into(),
+                ))
+            })?;
+
+        if let Some((u, _)) = state.repo.get_user_by_email(identifier).await? {
+            if u.id == "local-user" {
+                return Err(ApiError(CoreError::NotFound(format!(
+                    "No registered account found for \"{identifier}\". Only users with an existing account can be invited."
+                ))));
+            }
+            if u.disabled {
+                return Err(ApiError(CoreError::BadRequest(
+                    "Cannot invite a disabled account.".into(),
+                )));
+            }
+            u
+        } else {
+            let matches = state.repo.find_active_users_by_display_name(identifier).await?;
+            match matches.len() {
+                0 => {
+                    return Err(ApiError(CoreError::NotFound(format!(
+                        "No registered account found for \"{identifier}\". Only users with an existing account can be invited."
+                    ))));
+                }
+                1 => matches.into_iter().next().unwrap(),
+                _ => {
+                    return Err(ApiError(CoreError::BadRequest(
+                        "Multiple accounts share that display name; please select one from the suggestions or enter their email.".into(),
+                    )));
+                }
+            }
+        }
     };
+
     if let Some(ProjectRole::Owner) = state.repo.get_member_role(&id, &user.id).await? {
         return Err(ApiError(CoreError::BadRequest(
             "cannot change the role of a project owner".into(),

@@ -16,6 +16,7 @@ import type {
   SyncTexInverseResult,
   TemplateInfo,
   User,
+  UserSearchHit,
 } from './types';
 
 const TOKEN_KEY = 'ferrotex-token';
@@ -258,11 +259,23 @@ export const api = {
     return request(`/api/projects/${id}/members`);
   },
 
-  addMember(id: string, email: string, role: ProjectRole): Promise<ProjectMember[]> {
+  searchUsers(query: string, projectId?: string): Promise<UserSearchHit[]> {
+    const q = new URLSearchParams();
+    if (query.trim()) q.set('q', query.trim());
+    if (projectId) q.set('project_id', projectId);
+    const qs = q.toString();
+    return request(`/api/users/search${qs ? `?${qs}` : ''}`);
+  },
+
+  addMember(
+    id: string,
+    target: { user_id?: string; query?: string; email?: string },
+    role: ProjectRole,
+  ): Promise<ProjectMember[]> {
     return request(`/api/projects/${id}/members`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, role }),
+      body: JSON.stringify({ ...target, role }),
     });
   },
 

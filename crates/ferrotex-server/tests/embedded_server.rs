@@ -606,16 +606,50 @@ async fn collaboration_invite_roles_share_links_and_live_edit_sync() {
         .unwrap()
         .to_string();
 
-    // 1. Owner invites User B as viewer -> can read, cannot write or compile.
+    // 1. Search registered users by display name, then invite User B by display name as viewer.
+    let (code, search_body) = http_json_auth(
+        addr,
+        "GET",
+        &format!("/api/users/search?q=User%20B&project_id={proj_id}"),
+        None,
+        Some(&owner_tok),
+    )
+    .await;
+    assert_eq!(code, 200, "{search_body}");
+    assert!(search_body.contains("viewer@collab.test"), "{search_body}");
+
+    // Non-existent account must be rejected (404).
     let (code, _) = http_json_auth(
         addr,
         "POST",
         &format!("/api/projects/{proj_id}/members"),
-        Some(json!({ "email": "viewer@collab.test", "role": "viewer" })),
+        Some(json!({ "query": "nobody@fake.test", "role": "editor" })),
+        Some(&owner_tok),
+    )
+    .await;
+    assert_eq!(code, 404);
+
+    let (code, _) = http_json_auth(
+        addr,
+        "POST",
+        &format!("/api/projects/{proj_id}/members"),
+        Some(json!({ "query": "User B", "role": "viewer" })),
         Some(&owner_tok),
     )
     .await;
     assert_eq!(code, 201);
+
+    // After joining, User B is excluded from search for this project.
+    let (code, search_after) = http_json_auth(
+        addr,
+        "GET",
+        &format!("/api/users/search?q=User%20B&project_id={proj_id}"),
+        None,
+        Some(&owner_tok),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert!(!search_after.contains("viewer@collab.test"), "{search_after}");
 
     let (code, _) = http_json_auth(
         addr,

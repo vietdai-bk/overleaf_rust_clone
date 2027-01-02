@@ -57,9 +57,14 @@ export function AuthModal({
     setShowPwdForm(false);
     setCurrPwd('');
     setNextPwd('');
+    if (!currentUser) {
+      setEmail('');
+      setPassword('');
+      setDisplayName('');
+    }
     if (canGuest) setMode('guest');
     else if (!allowRegister && mode === 'register') setMode('login');
-  }, [open, canGuest, allowRegister, mode]);
+  }, [open, currentUser, canGuest, allowRegister, mode]);
 
   if (!open) return null;
 

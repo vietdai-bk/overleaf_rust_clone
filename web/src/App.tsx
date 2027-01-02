@@ -176,6 +176,41 @@ export function App() {
     }
   }, []);
 
+  const resetWorkspaceState = useCallback(() => {
+    if (autoCompileTimerRef.current) {
+      window.clearTimeout(autoCompileTimerRef.current);
+      autoCompileTimerRef.current = null;
+    }
+    if (projectWsRef.current) {
+      projectWsRef.current.close();
+      projectWsRef.current = null;
+    }
+    lastPdfCompiledAtRef.current = null;
+    setProjects([]);
+    setActiveProject(null);
+    setFiles([]);
+    setActivePath(null);
+    setActiveIsBinary(false);
+    setFileCache({});
+    setPeers([]);
+    setProjectPeers([]);
+    setComments([]);
+    setCommentDraft(null);
+    setCompileResult(null);
+    setCompiling(false);
+    setPdfBytes(null);
+    setHighlightTarget(null);
+    setPendingJump(null);
+    setCommentsOpen(false);
+    setBibOpen(false);
+    setLogsOpen(false);
+    setHistoryOpen(false);
+    setSettingsOpen(false);
+    setShareOpen(false);
+    setModalOpen(false);
+    setAdminOpen(false);
+  }, []);
+
   const openFile = useCallback(
     async (projectId: string, path: string, knownBinary = false) => {
       setActivePath(path);
@@ -306,12 +341,12 @@ export function App() {
           (preferredProjectId && list.find((p) => p.id === preferredProjectId)) || list[0];
         await loadProject(chosen);
       } else {
-        setActiveProject(null);
+        resetWorkspaceState();
       }
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Backend unavailable', true);
     }
-  }, [loadProject, toast]);
+  }, [loadProject, resetWorkspaceState, toast]);
 
   // Initial bootstrap (also handles ?share=<token> URLs).
   useEffect(() => {
@@ -1417,7 +1452,14 @@ export function App() {
         onLogout={() => {
           setAuthToken(null);
           setShareToken(null);
-          setAdminOpen(false);
+          setPendingShareToken(null);
+          setPendingShareInfo(null);
+          initialAutoTriggeredRef.current.clear();
+          setCurrentUser(null);
+          resetWorkspaceState();
+          if (authRequired) {
+            setAuthOpen(true);
+          }
           if (window.location.pathname === '/admin') {
             window.history.replaceState({}, '', '/');
           }
