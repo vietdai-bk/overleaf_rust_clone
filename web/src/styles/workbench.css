@@ -1786,3 +1786,128 @@ select:focus-visible {
 .toolchain-status.missing {
   color: var(--status-error);
 }
+
+/* Overleaf-style Collaboration, Presence & Remote Cursors */
+.role-pill-readonly {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--status-warn-bg);
+  color: var(--status-warn);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.avatar-wrap {
+  position: relative;
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.avatar-dot-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  background: transparent;
+  border: none;
+  border-radius: 50%;
+  cursor: pointer;
+  transition: transform 120ms ease;
+}
+
+.avatar-dot-btn:hover {
+  transform: scale(1.08);
+  z-index: 2;
+}
+
+.member-online-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #22c55e;
+  border: 1.5px solid var(--bg-surface);
+}
+
+.share-link-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+}
+
+.share-link-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.share-link-url-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.invite-banner {
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
+  background: var(--accent-soft);
+  color: var(--ink-primary);
+  border: 1px solid var(--accent-primary);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.editor-mount-wrap .cm-ySelectionCaret {
+  position: relative;
+  border-left: 2px solid;
+  margin-left: -1px;
+  margin-right: -1px;
+  box-sizing: border-box;
+  display: inline;
+  pointer-events: auto;
+}
+
+.editor-mount-wrap .cm-ySelectionCaretDot {
+  position: absolute;
+  top: -3px;
+  left: -4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: inherit;
+}
+
+.editor-mount-wrap .cm-ySelectionInfo {
+  position: absolute;
+  top: -1.35em;
+  left: -1px;
+  font-family: var(--font-sans);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.25;
+  padding: 1px 5px;
+  border-radius: 3px 3px 3px 0;
+  color: #ffffff;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0.92;
+  transition: opacity 150ms ease;
+  z-index: 20;
+}
+
+.editor-mount-wrap .cm-ySelectionCaret:hover > .cm-ySelectionInfo {
+  opacity: 1;
+}

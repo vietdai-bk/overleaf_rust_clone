@@ -9,6 +9,7 @@ import type {
   ProjectMember,
   ProjectRole,
   ShareLink,
+  ShareLinkInfo,
   SnapshotDiffResponse,
   SnapshotSummary,
   SyncTexForwardTarget,
@@ -179,6 +180,10 @@ export const api = {
     });
   },
 
+  getShareLinkInfo(token: string): Promise<ShareLinkInfo> {
+    return request(`/api/share/${encodeURIComponent(token)}/info`);
+  },
+
   joinByShareLink(
     token: string,
     display_name?: string,
@@ -203,6 +208,10 @@ export const api = {
 
   listProjects(): Promise<Project[]> {
     return request('/api/projects');
+  },
+
+  getProject(id: string): Promise<Project> {
+    return request(`/api/projects/${id}`);
   },
 
   pickLocalFolder(initial_dir?: string): Promise<{ path: string | null }> {
@@ -254,6 +263,18 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email, role }),
+    });
+  },
+
+  updateMemberRole(
+    id: string,
+    userId: string,
+    role: ProjectRole,
+  ): Promise<ProjectMember[]> {
+    return request(`/api/projects/${id}/members/${userId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ role }),
     });
   },
 

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { KeyRound, LogOut, ShieldCheck, UserRound, X } from 'lucide-react';
-import type { User } from '../api/types';
+import type { ShareLinkInfo, User } from '../api/types';
 
 interface AuthModalProps {
   open: boolean;
@@ -9,6 +9,7 @@ interface AuthModalProps {
   allowRegister?: boolean;
   allowGuestShare?: boolean;
   pendingShareToken?: string | null;
+  pendingShareInfo?: ShareLinkInfo | null;
   onClose: () => void;
   onLogin: (email: string, password: string) => Promise<void>;
   onRegister: (email: string, displayName: string, password: string) => Promise<void>;
@@ -25,6 +26,7 @@ export function AuthModal({
   allowRegister = true,
   allowGuestShare = true,
   pendingShareToken,
+  pendingShareInfo,
   onClose,
   onLogin,
   onRegister,
@@ -128,6 +130,14 @@ export function AuthModal({
         </div>
 
         <div className="modal-body">
+          {pendingShareToken && pendingShareInfo && (
+            <div className="invite-banner">
+              You&apos;re invited to{' '}
+              <strong>{pendingShareInfo.role === 'editor' ? 'edit' : 'view'}</strong>{' '}
+              “{pendingShareInfo.project_name}”.
+            </div>
+          )}
+
           {currentUser && !pendingShareToken && (
             <div className="account-summary">
               <span className="avatar-dot" style={{ background: currentUser.color }}>

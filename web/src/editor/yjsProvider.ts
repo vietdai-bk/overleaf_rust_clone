@@ -13,6 +13,7 @@ export interface PeerPresence {
   clientId: number;
   name: string;
   color: string;
+  cursorOffset?: number;
 }
 
 export class WebSocketYjsProvider {
@@ -64,14 +65,32 @@ export class WebSocketYjsProvider {
     const peers: PeerPresence[] = [];
     this.awareness.getStates().forEach((state, clientId) => {
       if (clientId === this.doc.clientID) return;
-      const u = (state as { user?: { name?: string; color?: string } }).user;
-      if (u?.name) {
-        peers.push({
-          clientId,
-          name: u.name,
-          color: u.color ?? '#1F6E58',
-        });
+      const typed = state as {
+        user?: { name?: string; color?: string };
+        cursor?: { head?: unknown };
+      };
+      const u = typed.user;
+      if (!u?.name) return;
+      let cursorOffset: number | undefined;
+      if (typed.cursor?.head) {
+        try {
+          const abs = Y.createAbsolutePositionFromRelativePosition(
+            typed.cursor.head as Y.RelativePosition,
+            this.doc,
+          );
+          if (abs && abs.type === this.ytext) {
+            cursorOffset = abs.index;
+          }
+        } catch {
+          // ignore malformed remote cursor payloads
+        }
       }
+      peers.push({
+        clientId,
+        name: u.name,
+        color: u.color ?? '#1F6E58',
+        cursorOffset,
+      });
     });
     this.onPeers(peers);
   };

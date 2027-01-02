@@ -41,6 +41,7 @@ import { WebSocketYjsProvider, type CollabStatus, type PeerPresence } from './yj
 
 export interface LatexEditorHandle {
   jumpToLine(line: number, column?: number): void;
+  jumpToOffset(offset: number): void;
   getCursorPosition(): { line: number; column: number };
   insertSnippet(snippet: string, wrapSelection?: [string, string]): void;
 }
@@ -351,6 +352,16 @@ export const LatexEditor = forwardRef<LatexEditorHandle, LatexEditorProps>(funct
       const safeLine = Math.min(Math.max(line, 1), view.state.doc.lines);
       const lineObj = view.state.doc.line(safeLine);
       const pos = Math.min(lineObj.from + Math.max(column - 1, 0), lineObj.to);
+      view.dispatch({
+        selection: { anchor: pos },
+        effects: EditorView.scrollIntoView(pos, { y: 'center' }),
+      });
+      view.focus();
+    },
+    jumpToOffset(offset: number) {
+      const view = viewRef.current;
+      if (!view) return;
+      const pos = Math.min(Math.max(offset, 0), view.state.doc.length);
       view.dispatch({
         selection: { anchor: pos },
         effects: EditorView.scrollIntoView(pos, { y: 'center' }),

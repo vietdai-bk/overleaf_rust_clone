@@ -67,7 +67,8 @@ pub fn api_router() -> Router<AppState> {
             "/admin/users/{user_id}",
             patch(admin_update_user).delete(admin_delete_user),
         )
-        // Share join
+        // Share join & preview
+        .route("/share/{token}/info", get(get_share_link_info))
         .route("/share/{token}/join", post(join_by_share_link))
         // Projects
         .route("/projects", get(list_projects).post(create_project))
@@ -82,7 +83,7 @@ pub fn api_router() -> Router<AppState> {
         )
         .route(
             "/projects/{id}/members/{user_id}",
-            delete(remove_member),
+            patch(update_member_role).delete(remove_member),
         )
         .route(
             "/projects/{id}/share-links",
@@ -992,18 +993,82 @@ async fn add_member(
     let role = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
     require_manage(role)?;
 
+    if payload.role == ProjectRole::Owner {
+        return Err(ApiError(CoreError::BadRequest(
+            "cannot assign owner role via invite".into(),
+        )));
+    }
     let Some((user, _)) = state.repo.get_user_by_email(&payload.email).await? else {
         return Err(ApiError(CoreError::NotFound(format!(
             "no user found with email {}",
             payload.email.trim()
         ))));
     };
+    if let Some(ProjectRole::Owner) = state.repo.get_member_role(&id, &user.id).await? {
+        return Err(ApiError(CoreError::BadRequest(
+            "cannot change the role of a project owner".into(),
+        )));
+    }
     state
         .repo
         .add_project_member(&id, &user.id, payload.role)
         .await?;
+    state
+        .emit(
+            &id,
+            ProjectEvent::MembersUpdated {
+                project_id: id.clone(),
+            },
+        )
+        .await;
     let members = state.repo.list_project_members(&id).await?;
     Ok((StatusCode::CREATED, Json(members)))
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateMemberRolePayload {
+    role: ProjectRole,
+}
+
+async fn update_member_role(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, user_id)): Path<(String, String)>,
+    Json(payload): Json<UpdateMemberRolePayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = resolve_auth(&state, &headers, None).await?;
+    let share = extract_share_token(&headers, None);
+    let role = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
+    require_manage(role)?;
+
+    if payload.role == ProjectRole::Owner {
+        return Err(ApiError(CoreError::BadRequest(
+            "cannot promote member to owner".into(),
+        )));
+    }
+    let Some(target_role) = state.repo.get_member_role(&id, &user_id).await? else {
+        return Err(ApiError(CoreError::NotFound("member not found".into())));
+    };
+    if target_role == ProjectRole::Owner {
+        return Err(ApiError(CoreError::BadRequest(
+            "cannot change the role of a project owner".into(),
+        )));
+    }
+
+    state
+        .repo
+        .add_project_member(&id, &user_id, payload.role)
+        .await?;
+    state
+        .emit(
+            &id,
+            ProjectEvent::MembersUpdated {
+                project_id: id.clone(),
+            },
+        )
+        .await;
+    let members = state.repo.list_project_members(&id).await?;
+    Ok(Json(members))
 }
 
 async fn remove_member(
@@ -1014,10 +1079,45 @@ async fn remove_member(
     let auth = resolve_auth(&state, &headers, None).await?;
     let share = extract_share_token(&headers, None);
     let role = resolve_project_role(&state, &auth, &id, share.as_deref()).await?;
-    require_manage(role)?;
+
+    let is_self_leave = !auth.is_guest && user_id == auth.id && role != ProjectRole::Owner;
+    if !is_self_leave {
+        require_manage(role)?;
+    }
+
+    if let Some(ProjectRole::Owner) = state.repo.get_member_role(&id, &user_id).await? {
+        return Err(ApiError(CoreError::BadRequest(
+            "cannot remove a project owner".into(),
+        )));
+    }
 
     state.repo.remove_project_member(&id, &user_id).await?;
+    state
+        .emit(
+            &id,
+            ProjectEvent::MembersUpdated {
+                project_id: id.clone(),
+            },
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_share_link_info(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let Some(link) = state.repo.get_share_link_by_token(&token).await? else {
+        return Err(ApiError(CoreError::NotFound(
+            "share link is invalid or revoked".into(),
+        )));
+    };
+    let project = state.repo.get_project(&link.project_id).await?;
+    Ok(Json(json!({
+        "project_name": project.name,
+        "role": link.role,
+        "allow_guest_share": state.allow_guest_share,
+    })))
 }
 
 async fn list_share_links(
@@ -1072,6 +1172,14 @@ async fn revoke_share_link(
     require_manage(role)?;
 
     state.repo.revoke_share_link(&id, &link_id).await?;
+    state
+        .emit(
+            &id,
+            ProjectEvent::MembersUpdated {
+                project_id: id.clone(),
+            },
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1114,6 +1222,14 @@ async fn join_by_share_link(
                         .repo
                         .add_project_member(&project.id, &auth.id, link.role)
                         .await?;
+                    state
+                        .emit(
+                            &project.id,
+                            ProjectEvent::MembersUpdated {
+                                project_id: project.id.clone(),
+                            },
+                        )
+                        .await;
                     link.role
                 }
             };

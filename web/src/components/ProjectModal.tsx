@@ -114,7 +114,14 @@ export function ProjectModal({
                       onClose();
                     }}
                   >
-                    <div className="project-row-title">{p.name}</div>
+                    <div className="project-row-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <span>{p.name}</span>
+                      {p.role && p.role !== 'owner' && (
+                        <span className="tree-badge">
+                          {p.role === 'editor' ? 'Can edit' : 'View only'}
+                        </span>
+                      )}
+                    </div>
                     <div className="project-row-sub">
                       {p.compiler} · main: {p.main_file}
                     </div>

@@ -5,6 +5,7 @@ import {
   BookMarked,
   CheckCircle2,
   ChevronDown,
+  Eye,
   FolderOpen,
   History,
   Loader2,
@@ -27,6 +28,8 @@ import type {
   HealthInfo,
   Project,
   ProjectEvent,
+  ProjectPresenceUser,
+  ShareLinkInfo,
   SyncTexForwardTarget,
   TemplateInfo,
   User,
@@ -80,6 +83,7 @@ export function App() {
   const [allowRegister, setAllowRegister] = useState(true);
   const [allowGuestShare, setAllowGuestShare] = useState(true);
   const [pendingShareToken, setPendingShareToken] = useState<string | null>(null);
+  const [pendingShareInfo, setPendingShareInfo] = useState<ShareLinkInfo | null>(null);
   const [adminOpen, setAdminOpen] = useState(false);
 
   const [templates, setTemplates] = useState<TemplateInfo[]>([]);
@@ -90,6 +94,7 @@ export function App() {
   const [activeIsBinary, setActiveIsBinary] = useState(false);
   const [fileCache, setFileCache] = useState<Record<string, string>>({});
   const [peers, setPeers] = useState<PeerPresence[]>([]);
+  const [projectPeers, setProjectPeers] = useState<ProjectPresenceUser[]>([]);
 
   const [comments, setComments] = useState<CommentThread[]>([]);
   const [commentsOpen, setCommentsOpen] = useState(false);
@@ -116,6 +121,11 @@ export function App() {
   const editorRef = useRef<LatexEditorHandle | null>(null);
   const fileCacheRef = useRef(fileCache);
   fileCacheRef.current = fileCache;
+  const activePathRef = useRef<string | null>(activePath);
+  activePathRef.current = activePath;
+  const currentUserRef = useRef<User | null>(currentUser);
+  currentUserRef.current = currentUser;
+  const projectWsRef = useRef<WebSocket | null>(null);
   const autoCompileTimerRef = useRef<number | null>(null);
   const highlightSeqRef = useRef(0);
   const jumpSeqRef = useRef(0);
@@ -205,6 +215,7 @@ export function App() {
       setActivePath(null);
       setActiveIsBinary(false);
       setPeers([]);
+      setProjectPeers([]);
       setCommentDraft(null);
 
       try {
@@ -309,19 +320,47 @@ export function App() {
     if (shareParam) {
       window.history.replaceState({}, '', window.location.pathname);
       setShareToken(shareParam);
-      api
-        .me()
-        .then(async (meRes) => {
-          setAuthRequired(meRes.auth_required);
-          if (meRes.user.id !== 'local-user' && !meRes.user.is_guest) {
-            const joined = await api.joinByShareLink(shareParam);
-            setCurrentUser(meRes.user);
-            await bootstrap(joined.project.id);
-            toast(`Joined "${joined.project.name}"`);
-          } else {
-            setPendingShareToken(shareParam);
-            setAuthOpen(true);
+      Promise.all([
+        api.health().catch(() => null),
+        api.getShareLinkInfo(shareParam).catch(() => null),
+        api.me().catch(() => null),
+      ])
+        .then(async ([healthRes, shareInfo, meRes]) => {
+          if (healthRes) {
+            setHealth(healthRes);
+            setAuthRequired(Boolean(healthRes.auth_required));
+            if (healthRes.allow_register !== undefined) setAllowRegister(healthRes.allow_register);
+            if (healthRes.allow_guest_share !== undefined) {
+              setAllowGuestShare(healthRes.allow_guest_share);
+            }
           }
+          setPendingShareInfo(shareInfo);
+          if (!shareInfo) {
+            setShareToken(null);
+            toast('Share link is invalid or has been revoked', true);
+            await bootstrap();
+            return;
+          }
+          if (meRes) {
+            setAuthRequired(meRes.auth_required);
+            if (meRes.allow_register !== undefined) setAllowRegister(meRes.allow_register);
+            if (meRes.allow_guest_share !== undefined) {
+              setAllowGuestShare(meRes.allow_guest_share);
+            }
+            if (meRes.user.id !== 'local-user' && !meRes.user.is_guest) {
+              const joined = await api.joinByShareLink(shareParam);
+              setShareToken(null);
+              setPendingShareInfo(null);
+              setCurrentUser(meRes.user);
+              await bootstrap(joined.project.id);
+              toast(
+                `Joined "${joined.project.name}" (${joined.role === 'editor' ? 'Can edit' : 'View only'})`,
+              );
+              return;
+            }
+          }
+          setPendingShareToken(shareParam);
+          setAuthOpen(true);
         })
         .catch(() => {
           setPendingShareToken(shareParam);
@@ -333,12 +372,19 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Project-level WebSocket event stream (compile status, file changes, comments, snapshots).
+  // Project-level WebSocket event stream (compile status, file changes, comments, snapshots, presence, role updates).
   useEffect(() => {
     if (!activeProject) return;
     const projectId = activeProject.id;
+    const prevRole = activeProject.role;
     let closed = false;
     const ws = new WebSocket(api.wsUrl(projectId));
+    projectWsRef.current = ws;
+
+    ws.onopen = () => {
+      if (closed) return;
+      ws.send(JSON.stringify({ type: 'active_file', path: activePathRef.current }));
+    };
 
     ws.onmessage = (evt) => {
       if (closed) return;
@@ -362,6 +408,33 @@ export function App() {
           void loadComments(projectId);
         } else if (event.type === 'snapshots_updated') {
           setHistoryRefreshSeq((s) => s + 1);
+        } else if (event.type === 'presence_updated') {
+          const selfId = currentUserRef.current?.id;
+          setProjectPeers(event.users.filter((u) => !selfId || u.user_id !== selfId));
+        } else if (event.type === 'members_updated') {
+          api
+            .getProject(projectId)
+            .then((updated) => {
+              if (closed) return;
+              setActiveProject(updated);
+              setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+              if (updated.role && prevRole && updated.role !== prevRole) {
+                toast(
+                  `Your permission is now: ${
+                    updated.role === 'editor'
+                      ? 'Can edit'
+                      : updated.role === 'viewer'
+                        ? 'View only'
+                        : 'Owner'
+                  }`,
+                );
+              }
+            })
+            .catch(() => {
+              if (closed) return;
+              toast('Access to this project was revoked', true);
+              void bootstrap();
+            });
         }
       } catch {
         // ignore non-JSON frames
@@ -370,9 +443,18 @@ export function App() {
 
     return () => {
       closed = true;
+      if (projectWsRef.current === ws) projectWsRef.current = null;
       ws.close();
     };
-  }, [activeProject, loadComments, loadPdf]);
+  }, [activeProject?.id, activeProject?.role, bootstrap, loadComments, loadPdf, toast]);
+
+  // Notify project presence socket whenever the user switches files.
+  useEffect(() => {
+    const ws = projectWsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'active_file', path: activePath }));
+    }
+  }, [activePath]);
 
   const runCompile = useCallback(
     async (clean = false, overrides?: { compiler?: CompilerEngine; main_file?: string }) => {
@@ -577,6 +659,50 @@ export function App() {
   const warnCount = compileResult?.diagnostics.filter((d) => d.severity === 'warning').length ?? 0;
   const isImageActive = activePath ? /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(activePath) : false;
 
+  const onlineUserIds = useMemo(
+    () => new Set(projectPeers.map((u) => u.user_id)),
+    [projectPeers],
+  );
+
+  const onlineCollaborators = useMemo(() => {
+    const cursorByName = new Map<string, number | undefined>();
+    for (const p of peers) {
+      if (p.cursorOffset !== undefined) cursorByName.set(p.name, p.cursorOffset);
+    }
+    const merged: Array<{
+      key: string;
+      name: string;
+      color: string;
+      role?: string;
+      activeFile: string | null;
+      cursorOffset?: number;
+    }> = [];
+    const seenNames = new Set<string>();
+    for (const u of projectPeers) {
+      seenNames.add(u.display_name);
+      merged.push({
+        key: u.user_id,
+        name: u.display_name,
+        color: u.color,
+        role: u.role === 'owner' ? 'Owner' : u.role === 'editor' ? 'Can edit' : 'View only',
+        activeFile: u.active_file,
+        cursorOffset: u.active_file === activePath ? cursorByName.get(u.display_name) : undefined,
+      });
+    }
+    for (const p of peers) {
+      if (!seenNames.has(p.name)) {
+        merged.push({
+          key: `crdt-${p.clientId}`,
+          name: p.name,
+          color: p.color,
+          activeFile: activePath,
+          cursorOffset: p.cursorOffset,
+        });
+      }
+    }
+    return merged;
+  }, [projectPeers, peers, activePath]);
+
   return (
     <div className="app-shell">
       <header className="studio-header">
@@ -611,18 +737,50 @@ export function App() {
         </div>
 
         <div className="header-group">
-          {peers.length > 0 && (
-            <div className="peer-avatars" title={peers.map((p) => p.name).join(', ')}>
-              {peers.slice(0, 4).map((peer) => (
+          {activeProject && !canEdit && (
+            <span className="role-pill-readonly" title="You have view-only access to this project">
+              <Eye size={12} />
+              <span>View only</span>
+            </span>
+          )}
+
+          {onlineCollaborators.length > 0 && (
+            <div className="peer-avatars">
+              {onlineCollaborators.slice(0, 5).map((collab) => {
+                const details = [collab.name, collab.role, collab.activeFile]
+                  .filter(Boolean)
+                  .join(' · ');
+                return (
+                  <button
+                    key={collab.key}
+                    type="button"
+                    className="avatar-dot-btn"
+                    title={`${details} (click to jump)`}
+                    onClick={async () => {
+                      if (!activeProject) return;
+                      if (collab.activeFile && collab.activeFile !== activePath) {
+                        await openFile(activeProject.id, collab.activeFile);
+                      } else if (collab.cursorOffset !== undefined) {
+                        editorRef.current?.jumpToOffset(collab.cursorOffset);
+                      }
+                    }}
+                  >
+                    <span className="avatar-dot" style={{ background: collab.color }}>
+                      {collab.name.slice(0, 1).toUpperCase()}
+                    </span>
+                    <span className="member-online-dot" />
+                  </button>
+                );
+              })}
+              {onlineCollaborators.length > 5 && (
                 <span
-                  key={peer.clientId}
                   className="avatar-dot"
-                  style={{ background: peer.color }}
-                  title={peer.name}
+                  style={{ background: 'var(--bg-active)', color: 'var(--ink-primary)' }}
+                  title={`${onlineCollaborators.length} collaborators online`}
                 >
-                  {peer.name.slice(0, 1).toUpperCase()}
+                  +{onlineCollaborators.length - 5}
                 </span>
-              ))}
+              )}
             </div>
           )}
 
@@ -724,13 +882,15 @@ export function App() {
           </button>
 
           <button
-            className="btn-icon"
+            className="btn btn-subtle"
+            style={{ height: 28, padding: '0 10px', fontSize: 12 }}
             disabled={!activeProject}
             title="Share project"
             aria-label="Share project"
             onClick={() => setShareOpen(true)}
           >
-            <Share2 size={15} />
+            <Share2 size={13} />
+            <span>Share</span>
           </button>
 
           {activeProject && (
@@ -1169,6 +1329,13 @@ export function App() {
         open={shareOpen}
         project={activeProject}
         canManage={canManage}
+        currentUserId={currentUser?.id}
+        allowGuestShare={allowGuestShare}
+        onlineUserIds={onlineUserIds}
+        onLeftProject={() => {
+          toast('You left the project');
+          void bootstrap();
+        }}
         onClose={() => setShareOpen(false)}
         onToast={toast}
       />
@@ -1180,15 +1347,20 @@ export function App() {
         allowRegister={allowRegister}
         allowGuestShare={allowGuestShare}
         pendingShareToken={pendingShareToken}
+        pendingShareInfo={pendingShareInfo}
         onClose={() => setAuthOpen(false)}
         onLogin={async (email, password) => {
           const res = await api.login({ email, password });
           setAuthToken(res.token);
           if (pendingShareToken) {
             const joined = await api.joinByShareLink(pendingShareToken);
+            setShareToken(null);
             setPendingShareToken(null);
+            setPendingShareInfo(null);
             await bootstrap(joined.project.id);
-            toast(`Signed in and joined "${joined.project.name}"`);
+            toast(
+              `Signed in and joined "${joined.project.name}" (${joined.role === 'editor' ? 'Can edit' : 'View only'})`,
+            );
           } else {
             await bootstrap();
             if (res.user.is_admin && window.location.pathname === '/admin') {
@@ -1202,9 +1374,13 @@ export function App() {
           setAuthToken(res.token);
           if (pendingShareToken) {
             const joined = await api.joinByShareLink(pendingShareToken);
+            setShareToken(null);
             setPendingShareToken(null);
+            setPendingShareInfo(null);
             await bootstrap(joined.project.id);
-            toast(`Joined "${joined.project.name}"`);
+            toast(
+              `Joined "${joined.project.name}" (${joined.role === 'editor' ? 'Can edit' : 'View only'})`,
+            );
           } else {
             await bootstrap();
             toast(`Welcome, ${res.user.display_name}`);
@@ -1217,6 +1393,7 @@ export function App() {
                 if (res.token) setAuthToken(res.token);
                 setShareToken(res.share_token);
                 setPendingShareToken(null);
+                setPendingShareInfo(null);
                 await bootstrap(res.project.id);
                 toast(`Joined "${res.project.name}" as ${displayName}`);
               }

@@ -551,3 +551,215 @@ async fn upload_folder_nested_and_move_entries_via_rename() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn collaboration_invite_roles_share_links_and_live_edit_sync() {
+    let data_tmp = tempfile::tempdir().unwrap();
+    let config = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        data_dir: data_tmp.path().to_path_buf(),
+        static_dir: None,
+        auth_required: true,
+        allow_register: true,
+        allow_guest_share: false,
+        cors_origin: None,
+        jwt_secret: Some("collab-test-secret-0123456789abcdef".to_string()),
+        compiler_backend: "local".to_string(),
+        docker_image: "ferrotex-texlive:latest".to_string(),
+    };
+
+    let (addr, handle) = ferrotex_server::start_server(config).await.unwrap();
+
+    let register_user = |email: &'static str, name: &'static str| async move {
+        let (code, body) = http_json(
+            addr,
+            "POST",
+            "/api/auth/register",
+            Some(json!({ "email": email, "display_name": name, "password": "password123" })),
+        )
+        .await;
+        assert_eq!(code, 201, "{body}");
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        (
+            parsed["token"].as_str().unwrap().to_string(),
+            parsed["user"]["id"].as_str().unwrap().to_string(),
+        )
+    };
+
+    let (owner_tok, _owner_id) = register_user("owner@collab.test", "Owner").await;
+    let (user_b_tok, user_b_id) = register_user("viewer@collab.test", "User B").await;
+    let (user_c_tok, user_c_id) = register_user("editlink@collab.test", "User C").await;
+    let (user_d_tok, _user_d_id) = register_user("viewlink@collab.test", "User D").await;
+
+    let (code, proj_body) = http_json_auth(
+        addr,
+        "POST",
+        "/api/projects",
+        Some(json!({ "name": "Collab Paper", "template": "blank" })),
+        Some(&owner_tok),
+    )
+    .await;
+    assert_eq!(code, 201, "{proj_body}");
+    let proj_id = serde_json::from_str::<Value>(&proj_body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Owner invites User B as viewer -> can read, cannot write or compile.
+    let (code, _) = http_json_auth(
+        addr,
+        "POST",
+        &format!("/api/projects/{proj_id}/members"),
+        Some(json!({ "email": "viewer@collab.test", "role": "viewer" })),
+        Some(&owner_tok),
+    )
+    .await;
+    assert_eq!(code, 201);
+
+    let (code, _) = http_json_auth(
+        addr,
+        "GET",
+        &format!("/api/projects/{proj_id}/file?path=main.tex"),
+        None,
+        Some(&user_b_tok),
+    )
+    .await;
+    assert_eq!(code, 200);
+
+    let (code, _) = http_json_auth(
+        addr,
+        "PUT",
+        &format!("/api/projects/{proj_id}/file"),
+        Some(json!({ "path": "main.tex", "content": "hack" })),
+        Some(&user_b_tok),
+    )
+    .await;
+    assert_eq!(code, 403);
+
+    let (code, _) = http_json_auth(
+        addr,
+        "POST",
+        &format!("/api/projects/{proj_id}/compile"),
+        Some(json!({})),
+        Some(&user_b_tok),
+    )
+    .await;
+    assert_eq!(code, 403);
+
+    // 2. Owner upgrades User B to editor -> can now edit.
+    let (code, _) = http_json_auth(
+        addr,
+        "PATCH",
+        &format!("/api/projects/{proj_id}/members/{user_b_id}"),
+        Some(json!({ "role": "editor" })),
+        Some(&owner_tok),
+    )
+    .await;
+    assert_eq!(code, 200);
+
+    let (code, _) = http_json_auth(
+        addr,
+        "PUT",
+        &format!("/api/projects/{proj_id}/file"),
+        Some(json!({ "path": "main.tex", "content": "\\documentclass{article}\n\\begin{document}Synced!\\end{document}" })),
+        Some(&user_b_tok),
+    )
+    .await;
+    assert_eq!(code, 200);
+
+    // 3. Create edit and view share links; verify public /info endpoint and join behavior.
+    let (code, edit_link_body) = http_json_auth(
+        addr,
+        "POST",
+        &format!("/api/projects/{proj_id}/share-links"),
+        Some(json!({ "role": "editor" })),
+        Some(&owner_tok),
+    )
+    .await;
+    assert_eq!(code, 201);
+    let edit_tok = serde_json::from_str::<Value>(&edit_link_body).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (code, view_link_body) = http_json_auth(
+        addr,
+        "POST",
+        &format!("/api/projects/{proj_id}/share-links"),
+        Some(json!({ "role": "viewer" })),
+        Some(&owner_tok),
+    )
+    .await;
+    assert_eq!(code, 201);
+    let view_tok = serde_json::from_str::<Value>(&view_link_body).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (code, info_body) = http_json(addr, "GET", &format!("/api/share/{edit_tok}/info"), None).await;
+    assert_eq!(code, 200, "{info_body}");
+    let info_json: Value = serde_json::from_str(&info_body).unwrap();
+    assert_eq!(info_json["project_name"], "Collab Paper");
+    assert_eq!(info_json["role"], "editor");
+
+    let (code, _) = http_json_auth(
+        addr,
+        "POST",
+        &format!("/api/share/{edit_tok}/join"),
+        None,
+        Some(&user_c_tok),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let (code, _) = http_json_auth(
+        addr,
+        "PUT",
+        &format!("/api/projects/{proj_id}/file"),
+        Some(json!({ "path": "notes.tex", "content": "From edit link" })),
+        Some(&user_c_tok),
+    )
+    .await;
+    assert_eq!(code, 200);
+
+    let (code, _) = http_json_auth(
+        addr,
+        "POST",
+        &format!("/api/share/{view_tok}/join"),
+        None,
+        Some(&user_d_tok),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let (code, _) = http_json_auth(
+        addr,
+        "PUT",
+        &format!("/api/projects/{proj_id}/file"),
+        Some(json!({ "path": "notes.tex", "content": "Blocked" })),
+        Some(&user_d_tok),
+    )
+    .await;
+    assert_eq!(code, 403);
+
+    // 4. User C leaves project -> loses access immediately.
+    let (code, _) = http_json_auth(
+        addr,
+        "DELETE",
+        &format!("/api/projects/{proj_id}/members/{user_c_id}"),
+        None,
+        Some(&user_c_tok),
+    )
+    .await;
+    assert_eq!(code, 204);
+    let (code, _) = http_json_auth(
+        addr,
+        "GET",
+        &format!("/api/projects/{proj_id}"),
+        None,
+        Some(&user_c_tok),
+    )
+    .await;
+    assert_eq!(code, 403);
+
+    handle.abort();
+}

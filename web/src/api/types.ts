@@ -63,6 +63,20 @@ export interface ShareLink {
   created_at: string;
 }
 
+export interface ShareLinkInfo {
+  project_name: string;
+  role: ProjectRole;
+  allow_guest_share: boolean;
+}
+
+export interface ProjectPresenceUser {
+  user_id: string;
+  display_name: string;
+  color: string;
+  role: ProjectRole;
+  active_file: string | null;
+}
+
 export interface SnapshotSummary {
   id: string;
   project_id: string;
@@ -210,4 +224,6 @@ export type ProjectEvent =
   | { type: 'compile_finished'; project_id: string; result: CompileResult }
   | { type: 'files_updated'; project_id: string }
   | { type: 'comments_updated'; project_id: string }
-  | { type: 'snapshots_updated'; project_id: string };
+  | { type: 'snapshots_updated'; project_id: string }
+  | { type: 'members_updated'; project_id: string }
+  | { type: 'presence_updated'; project_id: string; users: ProjectPresenceUser[] };
